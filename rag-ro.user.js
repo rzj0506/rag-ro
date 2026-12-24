@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.3
+// @version      0.1.4
 // @description  副本自动走位、拾取掉落物、开启幸运宝箱和触发祭坛。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -39,9 +39,9 @@
     const stationary = { x: 0, y: 0, keys: [] };
     const targetTypes = {
         drop: { priority: 0, label: '掉落物' },
-        chest: { priority: 1, label: '宝箱' },
-        supply: { priority: 2, label: '补给箱' },
-        shrine: { priority: 3, label: '祭坛' },
+        shrine: { priority: 1, label: '祭坛' },
+        chest: { priority: 2, label: '宝箱' },
+        supply: { priority: 3, label: '补给箱' },
         lucky: { priority: 4, label: '幸运宝箱' },
     };
     const heldKeys = new Set();
@@ -373,11 +373,9 @@
             let rank = separation;
             if (type === 'drop') {
                 if (drop.petPull || separation > 650 || (drop.pulled && separation < magnet)) return;
-                rank -= drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0;
-            }
-            if (type === 'drop' || type === 'chest') {
                 const screen = field.map.project(drop.x, drop.y, 0);
                 if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) return;
+                rank -= drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0;
             }
             if (best?.priority === priority && rank >= best.rank) return;
             best = { drop, separation, type, priority, rank };
