@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.4
-// @description  副本自动走位、拾取掉落物、开启幸运宝箱和触发祭坛。
+// @version      0.1.5
+// @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
 // @run-at       document-idle
@@ -43,13 +43,16 @@
         chest: { priority: 2, label: '宝箱' },
         supply: { priority: 3, label: '补给箱' },
         lucky: { priority: 4, label: '幸运宝箱' },
+        tree: { priority: 5, label: '绯红之树' },
     };
     const heldKeys = new Set();
     const luckyClicks = new WeakSet();
+    const treeRetryAt = new WeakMap();
     const attemptedModules = new Set();
     const saved = loadSettings();
     const settings = {
-        walk: saved.walk !== false, loot: saved.loot !== false, shrine: saved.shrine !== false, position: saved.position,
+        walk: saved.walk !== false, loot: saved.loot !== false, shrine: saved.shrine !== false,
+        treeMinutes: validMinutes(saved.treeMinutes), collapsed: saved.collapsed !== false, position: saved.position,
     };
     let enabled = false;
     let scene;
@@ -74,6 +77,10 @@
         try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* Storage may be disabled. */ }
     }
 
+    function validMinutes(value) {
+        return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+
     function newPlanner() {
         return { direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(), progress: null, route: null };
     }
@@ -86,37 +93,73 @@
         shadow.innerHTML = `
             <style>
                 :host { color: #edf1ff; font: 13px/1.4 system-ui, sans-serif; color-scheme: dark; }
-                section { width: min(238px, calc(100vw - 16px)); box-sizing: border-box; background: #151926;
+                section { width: min(248px, calc(100vw - 16px)); box-sizing: border-box; background: #151926;
                     border: 1px solid #515978; border-radius: 12px; box-shadow: 0 6px 22px #0008; }
+                section.collapsed { width: min(204px, calc(100vw - 16px)); }
                 header { display: flex; align-items: center; justify-content: space-between; gap: 6px;
-                    padding: 10px 12px; border-bottom: 1px solid #353c54; cursor: grab; user-select: none; touch-action: none; }
+                    padding: 7px 9px; cursor: grab; user-select: none; touch-action: none; }
                 header:active { cursor: grabbing; }
-                header span { color: #aeb9d6; font-size: 12px; }
-                main { padding: 10px 12px; display: grid; gap: 9px; }
+                header strong { display: block; white-space: nowrap; }
+                .run-state, small { color: #aeb9d6; font-size: 12px; }
+                .run-state[data-running="true"] { color: #aaf0dc; }
+                .actions { display: flex; gap: 6px; }
+                main { border-top: 1px solid #353c54; padding: 10px 12px; display: grid; gap: 9px; }
+                main[hidden] { display: none; }
                 .options { display: flex; gap: 8px; flex-wrap: wrap; }
                 label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
                 input { margin: 0; accent-color: #8fdec8; }
-                button { width: 100%; padding: 5px 8px; border: 1px solid #8fdec8; border-radius: 6px;
+                input[type="number"] { width: 4.6em; box-sizing: border-box; padding: 3px 5px;
+                    border: 1px solid #515978; border-radius: 4px; background: #111521; color: inherit; font: inherit; }
+                button { padding: 4px 7px; border: 1px solid #8fdec8; border-radius: 6px; white-space: nowrap;
                     background: #aaf0dc; color: #14282e; font: inherit; font-weight: 700; cursor: pointer; }
                 button[aria-pressed="true"] { background: #1d343d; color: #bdffec; }
+                .fold { border-color: #515978; background: #22293b; color: #edf1ff; }
                 output { min-height: 1.4em; color: #c4cee7; overflow-wrap: anywhere; }
             </style>
             <section aria-label="Ragna Survivors 刷图助手">
-                <header title="按住拖动"><strong>刷图助手</strong><span>F8 启停</span></header>
-                <main>
+                <header title="按住拖动">
+                    <div><strong>刷图助手</strong><span class="run-state" data-running="false" role="status">已停止</span></div>
+                    <div class="actions">
+                        <button class="toggle" type="button" title="F8 启停" aria-pressed="false">启动</button>
+                        <button class="fold" type="button" aria-expanded="false" aria-controls="assistant-options">展开</button>
+                    </div>
+                </header>
+                <main id="assistant-options" hidden>
                     <div class="options">
                         <label><input type="checkbox" data-setting="walk">自动走位</label>
                         <label><input type="checkbox" data-setting="loot">自动拾取</label>
                         <label><input type="checkbox" data-setting="shrine">自动祭坛</label>
                     </div>
-                    <button type="button" aria-pressed="false">启动</button>
+                    <div>
+                        <label>绯红之树 <input class="tree-minutes" type="number" min="0" step="any" inputmode="decimal"
+                            aria-describedby="tree-minutes-hint"> 分钟</label>
+                        <br><small id="tree-minutes-hint">按副本计时，0 为关闭</small>
+                    </div>
                     <output aria-live="polite">已停止</output>
                 </main>
             </section>`;
+        const frame = shadow.querySelector('section');
         const handle = shadow.querySelector('header');
-        const toggle = shadow.querySelector('button');
+        const toggle = shadow.querySelector('.toggle');
+        const fold = shadow.querySelector('.fold');
+        const details = shadow.querySelector('main');
+        const runState = shadow.querySelector('.run-state');
+        const minutes = shadow.querySelector('.tree-minutes');
         const status = shadow.querySelector('output');
+        const renderFold = () => {
+            frame.classList.toggle('collapsed', settings.collapsed);
+            details.hidden = settings.collapsed;
+            fold.textContent = settings.collapsed ? '展开' : '折叠';
+            fold.setAttribute('aria-expanded', String(!settings.collapsed));
+        };
+        renderFold();
         toggle.addEventListener('click', () => setEnabled(!enabled));
+        minutes.value = String(settings.treeMinutes);
+        minutes.addEventListener('change', () => {
+            settings.treeMinutes = validMinutes(minutes.valueAsNumber);
+            minutes.value = String(settings.treeMinutes);
+            saveSettings();
+        });
         for (const box of shadow.querySelectorAll('[data-setting]')) {
             const key = box.dataset.setting;
             box.checked = settings[key];
@@ -146,9 +189,16 @@
         } else {
             place(window.innerWidth - host.offsetWidth - 16, Math.min(250, window.innerHeight / 3));
         }
+        fold.addEventListener('click', () => {
+            const { left, top } = host.getBoundingClientRect();
+            settings.collapsed = !settings.collapsed;
+            renderFold();
+            settings.position = place(left, top);
+            saveSettings();
+        });
         let drag;
         handle.addEventListener('pointerdown', event => {
-            if (!event.isPrimary || event.button !== 0) return;
+            if (!event.isPrimary || event.button !== 0 || event.target.closest('button')) return;
             const rect = host.getBoundingClientRect();
             drag = { id: event.pointerId, x: event.clientX - rect.left, y: event.clientY - rect.top };
             handle.setPointerCapture(drag.id);
@@ -165,7 +215,7 @@
             const { left, top } = host.getBoundingClientRect();
             place(left, top);
         });
-        return { toggle, status };
+        return { toggle, status, runState };
     }
 
     function setStatus(message) {
@@ -178,6 +228,8 @@
         planner = newPlanner();
         panel.toggle.setAttribute('aria-pressed', String(active));
         panel.toggle.textContent = active ? '停止' : '启动';
+        panel.runState.textContent = active ? '运行中' : '已停止';
+        panel.runState.dataset.running = String(active);
         if (active) safelyTick();
         else setStatus(message);
     }
@@ -381,6 +433,13 @@
             best = { drop, separation, type, priority, rank };
         }
 
+        const ritual = field.ritual;
+        if (settings.treeMinutes > 0 && field.time / 60 >= settings.treeMinutes
+            && (ritual?.phase === 'idle' || ritual?.phase === 'asking')
+            && typeof ritual.near === 'function' && typeof ritual.padTap === 'function') {
+            consider(ritual.treeAt, 'tree');
+            if (best) return best;
+        }
         if (settings.shrine && Array.isArray(field.explore?.shrines)) {
             for (const shrine of field.explore.shrines) consider(shrine, 'shrine');
         }
@@ -420,13 +479,27 @@
         if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0
             || typeof map.cell !== 'function' || typeof map.cellToLogic !== 'function') return [];
         const start = map.cell(position.x, position.y);
-        if (start < 0) return [];
+        const goal = map.cell(drop.x, drop.y);
+        if (start < 0 || goal < 0) return [];
 
-        const queue = [start];
+        const goalX = goal % width;
+        const goalY = Math.floor(goal / width);
+        const remaining = cell => Math.abs(cell % width - goalX) + Math.abs(Math.floor(cell / width) - goalY);
+        const queue = [];
+        const first = remaining(start);
+        queue[first] = [{ cell: start, steps: 0 }];
+        const costs = new Map([[start, 0]]);
         const previous = new Map([[start, -1]]);
-        // Search the actual collision grid. A nearby tile is enough to trigger native pickup.
-        for (let head = 0; head < queue.length && head < 6400; head++) {
-            const cell = queue[head];
+        // Explore the cheapest routes toward the target first, including distant minimap markers.
+        for (let score = first, visited = 0; score < queue.length && visited < 6400;) {
+            const entry = queue[score]?.pop();
+            if (!entry) {
+                score++;
+                continue;
+            }
+            const { cell, steps } = entry;
+            if (costs.get(cell) !== steps) continue;
+            visited++;
             const column = cell % width;
             const row = Math.floor(cell / width);
             if (distance(map.cellToLogic(column, row), drop) <= 24) {
@@ -440,11 +513,13 @@
                 const x = column + direction.x;
                 const y = row + direction.y;
                 const next = y * width + x;
-                if (x < 0 || x >= width || y < 0 || y >= height || previous.has(next)) continue;
+                const nextSteps = steps + 1;
+                if (x < 0 || x >= width || y < 0 || y >= height || (costs.get(next) ?? Infinity) <= nextSteps) continue;
                 const center = map.cellToLogic(x, y);
                 if (!walkable(field, center.x, center.y)) continue;
+                costs.set(next, nextSteps);
                 previous.set(next, cell);
-                queue.push(next);
+                (queue[nextSteps + remaining(next)] ??= []).push({ cell: next, steps: nextSteps });
             }
         }
         return [];
@@ -497,9 +572,9 @@
 
     function chooseDirection(field, position, target, enemies, hazards, now) {
         const currentRisk = riskAt(position, enemies, hazards);
-        const insideShrine = withinShrine(target);
-        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (insideShrine && currentRisk.crowd > 28);
-        if (insideShrine && !urgent) return { direction: stationary, urgent, holdingShrine: true };
+        const holding = withinShrine(target) || (target?.type === 'tree' && field.ritual.near()) ? target.type : null;
+        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (holding !== null && currentRisk.crowd > 28);
+        if (holding && !urgent) return { direction: stationary, urgent, holding };
         if (!settings.walk && (urgent || !target)) return { direction: stationary, urgent };
         if (now >= planner.turnAt) {
             const index = directions.indexOf(planner.direction);
@@ -566,6 +641,15 @@
         setStatus(message);
     }
 
+    function triggerTree(ritual, now) {
+        setStatus(ritual.phase === 'asking' ? '等待绯红之树启动' : '正在触发绯红之树');
+        if (ritual.phase !== 'idle' || now < (treeRetryAt.get(ritual) ?? 0)) return;
+        treeRetryAt.set(ritual, now + 3000);
+        for (let tap = 0; tap < 3 && ritual.phase === 'idle'; tap++) {
+            if (!ritual.padTap() || ritual.clicks?.length === 0) break;
+        }
+    }
+
     function handleLuckyChest() {
         const dialog = document.querySelector('.rl-wrap');
         if (shown(dialog)) {
@@ -602,7 +686,9 @@
             void connect();
         }
         if (!enabled) return;
-        if (!settings.walk && !settings.loot && !settings.shrine) return pause('请选择要启用的功能');
+        if (!settings.walk && !settings.loot && !settings.shrine && settings.treeMinutes === 0) {
+            return pause('请选择要启用的功能');
+        }
         if (incompatible) return pause('当前游戏版本暂不兼容');
         const field = scene;
         if (settings.loot && field?.roletaBusy && !field.pvp && !field.over && field.hp > 0 && handleLuckyChest()) return;
@@ -626,15 +712,17 @@
             && (enemy.brain || distance(position, enemy) < 300));
         const hazards = hazardList(field, enemies);
         const target = pickTarget(field, position, now);
-        const { direction, urgent, waypoint, holdingShrine } = chooseDirection(field, position, target, enemies, hazards, now);
-        observeProgress(target, position, waypoint, urgent || holdingShrine, now);
+        const { direction, urgent, waypoint, holding } = chooseDirection(field, position, target, enemies, hazards, now);
+        observeProgress(target, position, waypoint, urgent || holding, now);
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (holdingShrine) setStatus('正在触发祭坛');
+        else if (holding === 'tree') triggerTree(field.ritual, now);
+        else if (holding === 'shrine') setStatus('正在触发祭坛');
         else if (target) setStatus(!waypoint || direction === stationary ? '等待安全路线'
             : `正在接近${targetTypes[target.type].label}`);
-        else setStatus(settings.walk ? '正在走位' : '等待掉落');
+        else setStatus(settings.walk ? '正在走位'
+            : settings.treeMinutes > 0 && !settings.loot && !settings.shrine ? '等待绯红之树' : '等待掉落');
     }
 
     function safelyTick() {
