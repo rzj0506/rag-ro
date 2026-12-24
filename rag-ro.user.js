@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.6
+// @version      0.1.7
 // @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -82,7 +82,10 @@
     }
 
     function newPlanner() {
-        return { direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(), progress: null, route: null };
+        return {
+            direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(),
+            progress: null, route: null, preparingTree: null,
+        };
     }
 
     function mountPanel() {
@@ -133,7 +136,7 @@
                     <div>
                         <label>绯红之树 <input class="tree-minutes" type="number" min="0" step="any" inputmode="decimal"
                             aria-describedby="tree-minutes-hint"> 分钟</label>
-                        <br><small id="tree-minutes-hint">按副本计时，0 为关闭</small>
+                        <br><small id="tree-minutes-hint">按副本计时，提前前往，0 为关闭</small>
                     </div>
                     <output aria-live="polite">已停止</output>
                 </main>
@@ -155,10 +158,19 @@
         renderFold();
         toggle.addEventListener('click', () => setEnabled(!enabled));
         minutes.value = String(settings.treeMinutes);
-        minutes.addEventListener('change', () => {
-            settings.treeMinutes = validMinutes(minutes.valueAsNumber);
-            minutes.value = String(settings.treeMinutes);
+        const saveTreeMinutes = () => {
+            const value = validMinutes(minutes.valueAsNumber);
+            if (value === settings.treeMinutes) return;
+            settings.treeMinutes = value;
+            planner.preparingTree = null;
             saveSettings();
+        };
+        minutes.addEventListener('input', () => {
+            if (!minutes.validity?.badInput) saveTreeMinutes();
+        });
+        minutes.addEventListener('change', () => {
+            saveTreeMinutes();
+            minutes.value = String(settings.treeMinutes);
         });
         for (const box of shadow.querySelectorAll('[data-setting]')) {
             const key = box.dataset.setting;
@@ -433,13 +445,6 @@
             best = { drop, separation, type, priority, rank };
         }
 
-        const ritual = field.ritual;
-        if (settings.treeMinutes > 0 && field.time / 60 >= settings.treeMinutes
-            && (ritual?.phase === 'idle' || ritual?.phase === 'asking')
-            && typeof ritual.near === 'function' && typeof ritual.padTap === 'function') {
-            consider(ritual.treeAt, 'tree');
-            if (best) return best;
-        }
         if (settings.shrine && Array.isArray(field.explore?.shrines)) {
             for (const shrine of field.explore.shrines) consider(shrine, 'shrine');
         }
@@ -570,11 +575,35 @@
         return samples;
     }
 
+    function tileSize(field) {
+        const size = field.map.width / field.map.meta?.gatWidth;
+        return Number.isFinite(size) && size > 0 ? size : 25;
+    }
+
+    function scheduledTree(field, position) {
+        const ritual = field.ritual;
+        const secondsLeft = settings.treeMinutes * 60 - field.time;
+        if (settings.treeMinutes === 0 || !Number.isFinite(secondsLeft)
+            || (ritual?.phase !== 'idle' && ritual?.phase !== 'asking')
+            || !point(ritual.treeAt) || typeof ritual.near !== 'function' || typeof ritual.padTap !== 'function') return null;
+
+        const separation = distance(position, ritual.treeAt);
+        const near = ritual.near();
+        if (secondsLeft > 0 && planner.preparingTree !== ritual) {
+            const speed = field.baseSpeed * field.moveMul;
+            const pace = Number.isFinite(speed) && speed > 0 ? speed : 170;
+            const gameSpeed = Number.isFinite(field.fast) && field.fast > 0 ? field.fast : 1;
+            const lead = near ? 15 : Math.max(45, separation / pace * gameSpeed * 2.5 + 15);
+            if (secondsLeft > lead) return null;
+        }
+        planner.preparingTree = ritual;
+        return { drop: ritual.treeAt, separation, type: 'tree', ritual, near, due: secondsLeft <= 0 };
+    }
+
     function activeRitualArea(field) {
         const ritual = field.ritual;
         if (ritual?.phase !== 'active' || !point(ritual.treeAt)) return null;
-        const tileSize = field.map.width / field.map.meta?.gatWidth;
-        const groundRadius = ritual.rad * (Number.isFinite(tileSize) && tileSize > 0 ? tileSize : 25);
+        const groundRadius = ritual.rad * tileSize(field);
         const ringSize = ritual.ring?.size;
         const radius = Number.isFinite(ringSize) && ringSize > 0 ? ringSize : groundRadius;
         return Number.isFinite(radius) && radius > 0 ? { center: ritual.treeAt, radius } : null;
@@ -606,8 +635,8 @@
 
     function chooseDirection(field, position, target, enemies, hazards, now, arena) {
         const currentRisk = riskAt(position, enemies, hazards);
-        const holding = withinShrine(target) || (target?.type === 'tree' && field.ritual.near()) ? target.type : null;
-        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (holding !== null && currentRisk.crowd > 28);
+        const holding = withinShrine(target);
+        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (holding && currentRisk.crowd > 28);
         if (holding && !urgent) return { direction: stationary, urgent, holding };
         if (!settings.walk && (urgent || !target)) return { direction: stationary, urgent };
         if (now >= planner.turnAt) {
@@ -622,14 +651,16 @@
         const insideRitual = arena && ritualDistance <= arena.radius;
         const returning = arena && ritualDistance > arena.radius * .56;
         const moveTarget = returning ? { drop: arena.center, type: 'tree' } : target;
-        const waypoint = urgent ? null : lootWaypoint(field, position, moveTarget, now);
+        const goingToTree = target?.type === 'tree';
+        const waypoint = urgent && !goingToTree ? null : lootWaypoint(field, position, moveTarget, now);
         const targetDistance = waypoint ? distance(position, waypoint) : 0;
         const pathLength = waypoint && moveTarget.type !== 'drop'
             ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
         const patrol = arena ? ritualPatrol(arena, position, ritualDistance, enemies) : planner.patrol;
+        const terrainWeight = goingToTree && waypoint ? .5 : 1;
         let best = stationary;
         let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .5;
-        if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd);
+        if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd) * terrainWeight;
         if (insideRitual) bestScore -= ritualEdgePenalty(ritualDistance, arena.radius);
         if (settings.walk && !waypoint) bestScore -= 5;
 
@@ -647,11 +678,11 @@
                 crossingWarning = Math.max(crossingWarning, sample.warning - currentRisk.warning);
                 crossingContact = Math.max(crossingContact, sample.contact - currentRisk.contact);
             }
-            const progress = waypoint ? targetDistance - distance(end, waypoint) : 0;
+            const progress = waypoint ? (targetDistance - distance(end, waypoint)) * (urgent ? .2 : 1) : 0;
             const heading = direction.x * patrol.x + direction.y * patrol.y;
             const patrolBonus = settings.walk && !urgent && !waypoint ? heading * 12 + path.length : 0;
             const continuity = direction === planner.direction ? 3 : 0;
-            const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) : 0;
+            const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) * terrainWeight : 0;
             const edge = insideRitual ? ritualEdgePenalty(endRitualDistance, arena.radius) : 0;
             const score = progress + patrolBonus + continuity - risk.warning * 46 - crossingWarning * 57
                 - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain - edge;
@@ -674,7 +705,8 @@
             || previous.distance - separation > 16) {
             planner.progress = { drop: target.drop, detour, distance: separation, since: now };
         } else if (now - previous.since > 2100) {
-            planner.ignored.set(target.drop, now + 5000);
+            if (target.type === 'tree') planner.route = null;
+            else planner.ignored.set(target.drop, now + 5000);
             planner.progress = null;
         }
     }
@@ -685,11 +717,11 @@
     }
 
     function triggerTree(ritual, now) {
-        setStatus(ritual.phase === 'asking' ? '等待绯红之树启动' : '正在触发绯红之树');
         if (ritual.phase !== 'idle' || now < (treeRetryAt.get(ritual) ?? 0)) return;
+        if (!ritual.padTap()) return;
         treeRetryAt.set(ritual, now + 3000);
-        for (let tap = 0; tap < 3 && ritual.phase === 'idle'; tap++) {
-            if (!ritual.padTap() || ritual.clicks?.length === 0) break;
+        for (let tap = 1; tap < 3 && ritual.phase === 'idle' && ritual.clicks?.length !== 0; tap++) {
+            if (!ritual.padTap()) break;
         }
     }
 
@@ -738,7 +770,14 @@
         if (!shown(document.getElementById('field-hud'))) return pause('等待进入副本');
         if (!field || now - sceneTime > sceneTimeout) return pause('等待副本画面');
         if (field.pvp) return pause('当前为 PvP 对局');
-        if (field.over || field.hp <= 0) return pause('本局已结束');
+        const treeDue = settings.treeMinutes > 0 && field.time >= settings.treeMinutes * 60;
+        const treeUnavailable = field.ritual?.phase === 'off' || !point(field.ritual?.treeAt);
+        if (field.over || field.hp <= 0) {
+            if (treeDue && !['active', 'ending', 'done'].includes(field.ritual?.phase)) {
+                return pause(treeUnavailable ? '本局已结束，绯红之树未开放' : '本局已结束，绯红之树未触发');
+            }
+            return pause('本局已结束');
+        }
         if (field.paused || field.duoWait || screenBlocked()) return pause('游戏暂停或正在等待选择');
         if (field.bossRoot > 0 || field.leap || field.cartRun) return pause('等待角色恢复移动');
         if (!field.map || !Array.isArray(field.enemies) || !Array.isArray(field.pickups) || !Array.isArray(field.teles)
@@ -754,18 +793,25 @@
         const enemies = field.enemies.filter(enemy => !enemy.dead && point(enemy)
             && (enemy.brain || distance(position, enemy) < 300));
         const hazards = hazardList(field, enemies);
-        const arena = settings.walk ? activeRitualArea(field) : null;
-        const target = arena ? null : pickTarget(field, position, now);
-        const { direction, urgent, waypoint, holding } = chooseDirection(field, position, target, enemies, hazards, now, arena);
+        const tree = scheduledTree(field, position);
+        if (tree?.due && tree.near) triggerTree(tree.ritual, now);
+        const ritual = settings.walk ? activeRitualArea(field) : null;
+        const waitingArea = settings.walk && tree?.near ? { center: tree.drop, radius: tileSize(field) * 5 } : null;
+        const target = ritual || tree?.near ? null : tree ?? pickTarget(field, position, now);
+        const { direction, urgent, waypoint, holding } = chooseDirection(
+            field, position, target, enemies, hazards, now, ritual ?? waitingArea,
+        );
         observeProgress(target, position, waypoint, urgent || holding, now);
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (arena) setStatus(distance(position, arena.center) > arena.radius ? '正在返回仪式圈' : '仪式中，圈内引怪');
-        else if (holding === 'tree') triggerTree(field.ritual, now);
-        else if (holding === 'shrine') setStatus('正在触发祭坛');
+        else if (ritual) setStatus(distance(position, ritual.center) > ritual.radius ? '正在返回仪式圈' : '仪式中，圈内引怪');
+        else if (tree?.near) setStatus(tree.ritual.phase === 'asking' ? '等待绯红之树启动'
+            : tree.due ? '正在触发绯红之树' : '已到树旁，等待设定时间');
+        else if (holding) setStatus('正在触发祭坛');
+        else if (treeDue && treeUnavailable) setStatus(field.ritual?.phase === 'off' ? '本局绯红之树未开放' : '等待绯红之树生成');
         else if (target) setStatus(!waypoint || direction === stationary ? '等待安全路线'
-            : `正在接近${targetTypes[target.type].label}`);
+            : tree && !tree.due ? '提前前往绯红之树' : `正在接近${targetTypes[target.type].label}`);
         else setStatus(settings.walk ? '正在走位'
             : settings.treeMinutes > 0 && !settings.loot && !settings.shrine ? '等待绯红之树' : '等待掉落');
     }
