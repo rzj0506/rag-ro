@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.0
-// @description  副本自动走位、拾取掉落物和可拖动面板。
+// @version      0.1.1
+// @description  副本自动走位、自动拾取掉落物和宝箱，支持拖动面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
 // @run-at       document-idle
@@ -326,20 +326,34 @@
         return { warning, contact, crowd };
     }
 
+    function canAffordChest(field) {
+        const cost = typeof field.chestCost === 'function' ? field.chestCost() : field.chestCost;
+        const price = Number.isFinite(cost) ? cost
+            : Number(document.getElementById('chest-cost')?.textContent.match(/\d+/)?.[0]);
+        return !Number.isFinite(price) || !Number.isFinite(field.zeny) || field.zeny >= price;
+    }
+
     function pickTarget(field, position, now) {
         const magnet = Math.max(18, 90 * (field.pickupMul || 1));
+        let affordable;
         let best = null;
-        let rank = Infinity;
-        for (const drop of field.pickups) {
-            if (!point(drop) || drop.petPull || (planner.ignored.get(drop) ?? 0) > now) continue;
+
+        function consider(drop, isChest) {
+            if (!point(drop) || drop.dead || (planner.ignored.get(drop) ?? 0) > now) return;
+            if (isChest && (drop.opened || !(affordable ??= canAffordChest(field)))) return;
+            if (!isChest && (drop.petPull || best?.isChest)) return;
             const separation = distance(position, drop);
-            if (separation > 650 || (drop.pulled && separation < magnet)) continue;
+            if (!isChest && (separation > 650 || (drop.pulled && separation < magnet))) return;
             const screen = field.map.project(drop.x, drop.y, 0);
-            if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) continue;
-            const priority = separation - (drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0);
-            if (priority >= rank) continue;
-            rank = priority;
-            best = { drop, separation, magnet };
+            if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) return;
+            const rank = separation - (isChest ? 0 : drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0);
+            if (best?.isChest === isChest && rank >= best.rank) return;
+            best = { drop, separation, isChest, rank };
+        }
+
+        for (const drop of field.pickups) consider(drop, drop?.kind === 'chest');
+        if (Array.isArray(field.chests)) {
+            for (const chest of field.chests) consider(chest, true);
         }
         return best;
     }
@@ -369,12 +383,13 @@
         const lookahead = Number.isFinite(speed) ? Math.max(32, Math.min(72, speed * .32)) : 48;
         const targetDistance = target?.separation ?? 0;
         const preferDrop = target && !urgent;
+        const pathLength = preferDrop && target.isChest ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
         let best = stationary;
         let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .24;
         if (settings.walk && !preferDrop) bestScore -= 5;
 
         for (const direction of directions) {
-            const path = candidatePath(field, position, direction, lookahead);
+            const path = candidatePath(field, position, direction, pathLength);
             if (path.length < 2) continue;
             const end = path.at(-1);
             const risk = riskAt(end, enemies, hazards);
@@ -453,7 +468,8 @@
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (target) setStatus(direction === stationary ? '等待安全的拾取路线' : '正在接近掉落物');
+        else if (target) setStatus(direction === stationary ? '等待安全的拾取路线'
+            : target.isChest ? '正在接近宝箱' : '正在接近掉落物');
         else setStatus(settings.walk ? '正在走位' : '等待掉落');
     }
 
