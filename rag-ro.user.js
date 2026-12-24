@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.5
+// @version      0.1.6
 // @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -570,7 +570,41 @@
         return samples;
     }
 
-    function chooseDirection(field, position, target, enemies, hazards, now) {
+    function activeRitualArea(field) {
+        const ritual = field.ritual;
+        if (ritual?.phase !== 'active' || !point(ritual.treeAt)) return null;
+        const tileSize = field.map.width / field.map.meta?.gatWidth;
+        const groundRadius = ritual.rad * (Number.isFinite(tileSize) && tileSize > 0 ? tileSize : 25);
+        const ringSize = ritual.ring?.size;
+        const radius = Number.isFinite(ringSize) && ringSize > 0 ? ringSize : groundRadius;
+        return Number.isFinite(radius) && radius > 0 ? { center: ritual.treeAt, radius } : null;
+    }
+
+    function ritualPatrol(arena, position, separation, enemies) {
+        const tangent = separation >= 12 ? {
+            x: (arena.center.y - position.y) / separation,
+            y: (position.x - arena.center.x) / separation,
+        } : planner.patrol;
+        let awayX = 0;
+        let awayY = 0;
+        for (const enemy of enemies) {
+            if (!enemy.rit) continue;
+            const dx = enemy.x - arena.center.x;
+            const dy = enemy.y - arena.center.y;
+            const distanceToTree = Math.hypot(dx, dy);
+            if (distanceToTree <= arena.radius || distanceToTree > arena.radius * 1.7) continue;
+            awayX -= dx / distanceToTree;
+            awayY -= dy / distanceToTree;
+        }
+        const strength = Math.max(1, Math.hypot(awayX, awayY));
+        return { x: tangent.x + .6 * awayX / strength, y: tangent.y + .6 * awayY / strength };
+    }
+
+    function ritualEdgePenalty(separation, radius) {
+        return Math.max(0, separation - radius * .48) * 1.5 + Math.max(0, separation - radius * .82) * 5;
+    }
+
+    function chooseDirection(field, position, target, enemies, hazards, now, arena) {
         const currentRisk = riskAt(position, enemies, hazards);
         const holding = withinShrine(target) || (target?.type === 'tree' && field.ritual.near()) ? target.type : null;
         const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (holding !== null && currentRisk.crowd > 28);
@@ -584,19 +618,27 @@
 
         const speed = field.baseSpeed * field.moveMul;
         const lookahead = Number.isFinite(speed) ? Math.max(32, Math.min(72, speed * .32)) : 48;
-        const waypoint = urgent ? null : lootWaypoint(field, position, target, now);
+        const ritualDistance = arena ? distance(position, arena.center) : 0;
+        const insideRitual = arena && ritualDistance <= arena.radius;
+        const returning = arena && ritualDistance > arena.radius * .56;
+        const moveTarget = returning ? { drop: arena.center, type: 'tree' } : target;
+        const waypoint = urgent ? null : lootWaypoint(field, position, moveTarget, now);
         const targetDistance = waypoint ? distance(position, waypoint) : 0;
-        const pathLength = waypoint && target.type !== 'drop'
+        const pathLength = waypoint && moveTarget.type !== 'drop'
             ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
+        const patrol = arena ? ritualPatrol(arena, position, ritualDistance, enemies) : planner.patrol;
         let best = stationary;
         let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .5;
         if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd);
+        if (insideRitual) bestScore -= ritualEdgePenalty(ritualDistance, arena.radius);
         if (settings.walk && !waypoint) bestScore -= 5;
 
         for (const direction of directions) {
             const path = candidatePath(field, position, direction, pathLength);
             if (path.length < 2) continue;
             const end = path.at(-1);
+            const endRitualDistance = insideRitual ? distance(end, arena.center) : 0;
+            if (insideRitual && !urgent && endRitualDistance > Math.max(ritualDistance, arena.radius * .94)) continue;
             const risk = riskAt(end, enemies, hazards);
             let crossingWarning = 0;
             let crossingContact = 0;
@@ -606,12 +648,13 @@
                 crossingContact = Math.max(crossingContact, sample.contact - currentRisk.contact);
             }
             const progress = waypoint ? targetDistance - distance(end, waypoint) : 0;
-            const heading = direction.x * planner.patrol.x + direction.y * planner.patrol.y;
+            const heading = direction.x * patrol.x + direction.y * patrol.y;
             const patrolBonus = settings.walk && !urgent && !waypoint ? heading * 12 + path.length : 0;
             const continuity = direction === planner.direction ? 3 : 0;
             const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) : 0;
+            const edge = insideRitual ? ritualEdgePenalty(endRitualDistance, arena.radius) : 0;
             const score = progress + patrolBonus + continuity - risk.warning * 46 - crossingWarning * 57
-                - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain;
+                - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain - edge;
             if (score <= bestScore) continue;
             bestScore = score;
             best = direction;
@@ -711,12 +754,14 @@
         const enemies = field.enemies.filter(enemy => !enemy.dead && point(enemy)
             && (enemy.brain || distance(position, enemy) < 300));
         const hazards = hazardList(field, enemies);
-        const target = pickTarget(field, position, now);
-        const { direction, urgent, waypoint, holding } = chooseDirection(field, position, target, enemies, hazards, now);
+        const arena = settings.walk ? activeRitualArea(field) : null;
+        const target = arena ? null : pickTarget(field, position, now);
+        const { direction, urgent, waypoint, holding } = chooseDirection(field, position, target, enemies, hazards, now, arena);
         observeProgress(target, position, waypoint, urgent || holding, now);
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
+        else if (arena) setStatus(distance(position, arena.center) > arena.radius ? '正在返回仪式圈' : '仪式中，圈内引怪');
         else if (holding === 'tree') triggerTree(field.ritual, now);
         else if (holding === 'shrine') setStatus('正在触发祭坛');
         else if (target) setStatus(!waypoint || direction === stationary ? '等待安全路线'
