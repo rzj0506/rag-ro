@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.1
-// @description  副本自动走位、自动拾取掉落物和宝箱，支持拖动面板。
+// @version      0.1.2
+// @description  副本自动走位、自动拾取掉落物、宝箱和补给箱，支持拖动面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
 // @run-at       document-idle
@@ -20,6 +20,8 @@
     const storageKey = `${panelId}:settings`;
     if (document.getElementById(panelId)) return;
 
+    const tickInterval = 100;
+    const sceneTimeout = 750;
     const movementKeys = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD' };
     const manualKeys = new Set([...Object.keys(movementKeys), 'arrowup', 'arrowleft', 'arrowdown', 'arrowright']);
     const directions = [
@@ -33,6 +35,7 @@
         direction.x /= length;
         direction.y /= length;
     }
+    const cardinalDirections = directions.filter(direction => direction.x === 0 || direction.y === 0);
     const stationary = { x: 0, y: 0, keys: [] };
     const heldKeys = new Set();
     const attemptedModules = new Set();
@@ -41,6 +44,7 @@
     let enabled = false;
     let scene;
     let sceneTime = 0;
+    let nextTickAt = 0;
     let connected = false;
     let incompatible = false;
     let probeAt = 0;
@@ -61,7 +65,7 @@
     }
 
     function newPlanner() {
-        return { direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(), progress: null };
+        return { direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(), progress: null, route: null };
     }
 
     function mountPanel() {
@@ -240,9 +244,13 @@
             }
             const update = expedition.prototype.update;
             expedition.prototype.update = function (...args) {
+                const now = performance.now();
+                if (enabled && (scene !== this || now - sceneTime > sceneTimeout)) releaseMovement();
                 const result = Reflect.apply(update, this, args);
                 scene = this;
                 sceneTime = performance.now();
+                if (enabled && (this.paused || this.over)) releaseMovement();
+                if (enabled && sceneTime >= nextTickAt) safelyTick();
                 return result;
             };
             connected = true;
@@ -327,7 +335,7 @@
     }
 
     function canAffordChest(field) {
-        const cost = typeof field.chestCost === 'function' ? field.chestCost() : field.chestCost;
+        const cost = field.chestPrice ?? (typeof field.chestCost === 'function' ? field.chestCost() : field.chestCost);
         const price = Number.isFinite(cost) ? cost
             : Number(document.getElementById('chest-cost')?.textContent.match(/\d+/)?.[0]);
         return !Number.isFinite(price) || !Number.isFinite(field.zeny) || field.zeny >= price;
@@ -335,27 +343,120 @@
 
     function pickTarget(field, position, now) {
         const magnet = Math.max(18, 90 * (field.pickupMul || 1));
-        let affordable;
         let best = null;
 
-        function consider(drop, isChest) {
-            if (!point(drop) || drop.dead || (planner.ignored.get(drop) ?? 0) > now) return;
-            if (isChest && (drop.opened || !(affordable ??= canAffordChest(field)))) return;
-            if (!isChest && (drop.petPull || best?.isChest)) return;
+        function consider(drop, type) {
+            if (!point(drop) || drop.dead || drop.view?.destroyed || (planner.ignored.get(drop) ?? 0) > now) return;
+            const priority = type === 'supply' ? 2 : type === 'chest' ? 1 : 0;
+            if (best && best.priority > priority) return;
+            if (type === 'chest' && (drop.opened || (!drop.free && !canAffordChest(field)))) return;
             const separation = distance(position, drop);
-            if (!isChest && (separation > 650 || (drop.pulled && separation < magnet))) return;
-            const screen = field.map.project(drop.x, drop.y, 0);
-            if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) return;
-            const rank = separation - (isChest ? 0 : drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0);
-            if (best?.isChest === isChest && rank >= best.rank) return;
-            best = { drop, separation, isChest, rank };
+            let rank = separation;
+            if (type === 'drop') {
+                if (drop.petPull || separation > 650 || (drop.pulled && separation < magnet)) return;
+                rank -= drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0;
+            }
+            if (type !== 'supply') {
+                const screen = field.map.project(drop.x, drop.y, 0);
+                if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) return;
+            }
+            if (best?.priority === priority && rank >= best.rank) return;
+            best = { drop, separation, type, priority, rank };
         }
 
-        for (const drop of field.pickups) consider(drop, drop?.kind === 'chest');
-        if (Array.isArray(field.chests)) {
-            for (const chest of field.chests) consider(chest, true);
+        if (Array.isArray(field.crates)) {
+            for (const crate of field.crates) consider(crate, 'supply');
         }
+        if (Array.isArray(field.chests)) {
+            for (const chest of field.chests) consider(chest, 'chest');
+        }
+        for (const drop of field.pickups) consider(drop, drop?.kind === 'chest' ? 'chest' : 'drop');
         return best;
+    }
+
+    function walkable(field, x, y) {
+        return field.map.walkable(x, y) && !field.ninho?.blocked(x, y);
+    }
+
+    function clearLine(field, start, end) {
+        const steps = Math.ceil(distance(start, end) / 8);
+        let previousY = start.y;
+        for (let step = 1; step <= steps; step++) {
+            const x = start.x + (end.x - start.x) * step / steps;
+            const y = start.y + (end.y - start.y) * step / steps;
+            if (!walkable(field, x, previousY) || !walkable(field, x, y)) return false;
+            previousY = y;
+        }
+        return true;
+    }
+
+    function findLootRoute(field, position, drop) {
+        const map = field.map;
+        const { gatWidth: width, gatHeight: height } = map.meta ?? {};
+        if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0
+            || typeof map.cell !== 'function' || typeof map.cellToLogic !== 'function') return [];
+        const start = map.cell(position.x, position.y);
+        if (start < 0) return [];
+
+        const queue = [start];
+        const previous = new Map([[start, -1]]);
+        // Search the actual collision grid. A nearby tile is enough to trigger native pickup.
+        for (let head = 0; head < queue.length && head < 6400; head++) {
+            const cell = queue[head];
+            const column = cell % width;
+            const row = Math.floor(cell / width);
+            if (distance(map.cellToLogic(column, row), drop) <= 24) {
+                const path = [];
+                for (let step = cell; step !== start; step = previous.get(step)) {
+                    path.push(map.cellToLogic(step % width, Math.floor(step / width)));
+                }
+                return path.reverse();
+            }
+            for (const direction of cardinalDirections) {
+                const x = column + direction.x;
+                const y = row + direction.y;
+                const next = y * width + x;
+                if (x < 0 || x >= width || y < 0 || y >= height || previous.has(next)) continue;
+                const center = map.cellToLogic(x, y);
+                if (!walkable(field, center.x, center.y)) continue;
+                previous.set(next, cell);
+                queue.push(next);
+            }
+        }
+        return [];
+    }
+
+    function lootWaypoint(field, position, target, now) {
+        if (!target || target.type === 'drop' || clearLine(field, position, target.drop)) {
+            planner.route = null;
+            return target?.drop;
+        }
+
+        let route = planner.route;
+        if (route?.drop === target.drop && route.path[route.index]) {
+            while (route.index + 1 < route.path.length
+                && clearLine(field, position, route.path[route.index + 1])) route.index++;
+            const waypoint = route.path[route.index];
+            if (clearLine(field, position, waypoint)) return waypoint;
+        }
+        if (route?.drop === target.drop && now < route.retryAt) return null;
+        route = { drop: target.drop, path: findLootRoute(field, position, target.drop), index: 0, retryAt: now + 900 };
+        planner.route = route;
+        return route.path[0];
+    }
+
+    function terrainPressure(field, position, crowd) {
+        let pressure = 0;
+        let exits = 0;
+        for (const direction of directions) {
+            let step = 12;
+            for (; step <= 132; step += 12) {
+                if (!walkable(field, position.x + direction.x * step, position.y + direction.y * step)) break;
+            }
+            if (step > 132) exits++;
+            else pressure += (144 - step) / 8;
+        }
+        return (pressure + Math.max(0, 3 - exits) * 10) * (.75 + Math.min(1.25, crowd / 50));
     }
 
     function candidatePath(field, position, direction, lookahead) {
@@ -363,7 +464,8 @@
         for (let step = 8; step <= lookahead; step += 8) {
             const x = position.x + direction.x * step;
             const y = position.y + direction.y * step;
-            if (!field.map.walkable(x, y) || field.ninho?.blocked(x, y)) break;
+            const previousY = samples.at(-1)?.y ?? position.y;
+            if (!walkable(field, x, previousY) || !walkable(field, x, y)) break;
             samples.push({ x, y });
         }
         return samples;
@@ -381,12 +483,14 @@
 
         const speed = field.baseSpeed * field.moveMul;
         const lookahead = Number.isFinite(speed) ? Math.max(32, Math.min(72, speed * .32)) : 48;
-        const targetDistance = target?.separation ?? 0;
-        const preferDrop = target && !urgent;
-        const pathLength = preferDrop && target.isChest ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
+        const waypoint = urgent ? null : lootWaypoint(field, position, target, now);
+        const targetDistance = waypoint ? distance(position, waypoint) : 0;
+        const pathLength = waypoint && target.type !== 'drop'
+            ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
         let best = stationary;
-        let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .24;
-        if (settings.walk && !preferDrop) bestScore -= 5;
+        let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .5;
+        if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd);
+        if (settings.walk && !waypoint) bestScore -= 5;
 
         for (const direction of directions) {
             const path = candidatePath(field, position, direction, pathLength);
@@ -400,27 +504,31 @@
                 crossingWarning = Math.max(crossingWarning, sample.warning - currentRisk.warning);
                 crossingContact = Math.max(crossingContact, sample.contact - currentRisk.contact);
             }
-            const progress = preferDrop ? targetDistance - distance(end, target.drop) : 0;
+            const progress = waypoint ? targetDistance - distance(end, waypoint) : 0;
             const heading = direction.x * planner.patrol.x + direction.y * planner.patrol.y;
-            const patrolBonus = settings.walk && !urgent && !preferDrop ? heading * 12 + path.length : 0;
+            const patrolBonus = settings.walk && !urgent && !waypoint ? heading * 12 + path.length : 0;
             const continuity = direction === planner.direction ? 3 : 0;
+            const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) : 0;
             const score = progress + patrolBonus + continuity - risk.warning * 46 - crossingWarning * 57
-                - risk.contact * 12 - crossingContact * 15 - risk.crowd * .24;
+                - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain;
             if (score <= bestScore) continue;
             bestScore = score;
             best = direction;
         }
-        return { direction: best, urgent };
+        return { direction: best, urgent, waypoint };
     }
 
-    function observeProgress(target, urgent, now) {
+    function observeProgress(target, position, waypoint, urgent, now) {
         if (urgent || !target) {
             planner.progress = null;
             return;
         }
+        const detour = waypoint && waypoint !== target.drop ? waypoint : null;
+        const separation = detour ? distance(position, detour) : target.separation;
         const previous = planner.progress;
-        if (previous?.drop !== target.drop || previous.distance - target.separation > 16) {
-            planner.progress = { drop: target.drop, distance: target.separation, since: now };
+        if (previous?.drop !== target.drop || previous.detour?.x !== detour?.x || previous.detour?.y !== detour?.y
+            || previous.distance - separation > 16) {
+            planner.progress = { drop: target.drop, detour, distance: separation, since: now };
         } else if (now - previous.since > 2100) {
             planner.ignored.set(target.drop, now + 5000);
             planner.progress = null;
@@ -432,19 +540,17 @@
         setStatus(message);
     }
 
-    function tick() {
-        const now = performance.now();
+    function tick(now) {
         if (!connected && now >= probeAt) {
             probeAt = now + 1500;
             void connect();
         }
         if (!enabled) return;
-        if (document.hidden || !document.hasFocus()) return pause('窗口未聚焦，已暂停');
         if (!settings.walk && !settings.loot) return pause('请选择要启用的功能');
         if (incompatible) return pause('当前游戏版本暂不兼容');
         if (!shown(document.getElementById('field-hud'))) return pause('等待进入副本');
         const field = scene;
-        if (!field || now - sceneTime > 750) return pause('等待副本画面');
+        if (!field || now - sceneTime > sceneTimeout) return pause('等待副本画面');
         if (field.pvp) return pause('当前为 PvP 对局');
         if (field.over || field.hp <= 0) return pause('本局已结束');
         if (field.paused || field.duoWait || screenBlocked()) return pause('游戏暂停或正在等待选择');
@@ -463,23 +569,27 @@
             && (enemy.brain || distance(position, enemy) < 300));
         const hazards = hazardList(field, enemies);
         const target = settings.loot ? pickTarget(field, position, now) : null;
-        const { direction, urgent } = chooseDirection(field, position, target, enemies, hazards, now);
-        observeProgress(target, urgent, now);
+        const { direction, urgent, waypoint } = chooseDirection(field, position, target, enemies, hazards, now);
+        observeProgress(target, position, waypoint, urgent, now);
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (target) setStatus(direction === stationary ? '等待安全的拾取路线'
-            : target.isChest ? '正在接近宝箱' : '正在接近掉落物');
+        else if (target) setStatus(!waypoint || direction === stationary ? '等待安全的拾取路线'
+            : target.type === 'supply' ? '正在接近补给箱' : target.type === 'chest' ? '正在接近宝箱' : '正在接近掉落物');
         else setStatus(settings.walk ? '正在走位' : '等待掉落');
     }
 
     function safelyTick() {
-        try { tick(); } catch (error) {
+        const now = performance.now();
+        nextTickAt = now + tickInterval;
+        try { tick(now); } catch (error) {
             setEnabled(false, '副本读取异常，已停止');
             console.warn('[Ragna Survivors 刷图助手]', error);
         }
     }
 
-    window.setInterval(safelyTick, 100);
+    window.setInterval(() => {
+        if (performance.now() >= nextTickAt) safelyTick();
+    }, tickInterval);
     safelyTick();
 })();
