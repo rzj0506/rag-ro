@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.2
-// @description  副本自动走位、自动拾取掉落物、宝箱和补给箱，支持拖动面板。
+// @version      0.1.3
+// @description  副本自动走位、拾取掉落物、开启幸运宝箱和触发祭坛。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
 // @run-at       document-idle
@@ -37,10 +37,20 @@
     }
     const cardinalDirections = directions.filter(direction => direction.x === 0 || direction.y === 0);
     const stationary = { x: 0, y: 0, keys: [] };
+    const targetTypes = {
+        drop: { priority: 0, label: '掉落物' },
+        chest: { priority: 1, label: '宝箱' },
+        supply: { priority: 2, label: '补给箱' },
+        shrine: { priority: 3, label: '祭坛' },
+        lucky: { priority: 4, label: '幸运宝箱' },
+    };
     const heldKeys = new Set();
+    const luckyClicks = new WeakSet();
     const attemptedModules = new Set();
     const saved = loadSettings();
-    const settings = { walk: saved.walk !== false, loot: saved.loot !== false, position: saved.position };
+    const settings = {
+        walk: saved.walk !== false, loot: saved.loot !== false, shrine: saved.shrine !== false, position: saved.position,
+    };
     let enabled = false;
     let scene;
     let sceneTime = 0;
@@ -97,6 +107,7 @@
                     <div class="options">
                         <label><input type="checkbox" data-setting="walk">自动走位</label>
                         <label><input type="checkbox" data-setting="loot">自动拾取</label>
+                        <label><input type="checkbox" data-setting="shrine">自动祭坛</label>
                     </div>
                     <button type="button" aria-pressed="false">启动</button>
                     <output aria-live="polite">已停止</output>
@@ -341,22 +352,30 @@
         return !Number.isFinite(price) || !Number.isFinite(field.zeny) || field.zeny >= price;
     }
 
+    function withinShrine(target) {
+        if (target?.type !== 'shrine') return false;
+        const size = target.drop.ring?.size;
+        const radius = Number.isFinite(size) && size > 0 ? size : 45;
+        return target.separation <= radius * .9;
+    }
+
     function pickTarget(field, position, now) {
         const magnet = Math.max(18, 90 * (field.pickupMul || 1));
         let best = null;
 
         function consider(drop, type) {
             if (!point(drop) || drop.dead || drop.view?.destroyed || (planner.ignored.get(drop) ?? 0) > now) return;
-            const priority = type === 'supply' ? 2 : type === 'chest' ? 1 : 0;
+            const { priority } = targetTypes[type];
             if (best && best.priority > priority) return;
             if (type === 'chest' && (drop.opened || (!drop.free && !canAffordChest(field)))) return;
+            if (type === 'lucky' && drop.tried > 0) return;
             const separation = distance(position, drop);
             let rank = separation;
             if (type === 'drop') {
                 if (drop.petPull || separation > 650 || (drop.pulled && separation < magnet)) return;
                 rank -= drop.kind === 'item' ? 160 : drop.kind === 'xp' ? 35 : 0;
             }
-            if (type !== 'supply') {
+            if (type === 'drop' || type === 'chest') {
                 const screen = field.map.project(drop.x, drop.y, 0);
                 if (!(screen.x >= 0 && screen.x <= innerWidth && screen.y >= 0 && screen.y <= innerHeight)) return;
             }
@@ -364,6 +383,13 @@
             best = { drop, separation, type, priority, rank };
         }
 
+        if (settings.shrine && Array.isArray(field.explore?.shrines)) {
+            for (const shrine of field.explore.shrines) consider(shrine, 'shrine');
+        }
+        if (withinShrine(best) || !settings.loot) return best;
+        if (field.roletaOn !== false && Array.isArray(field.roletas)) {
+            for (const chest of field.roletas) consider(chest, 'lucky');
+        }
         if (Array.isArray(field.crates)) {
             for (const crate of field.crates) consider(crate, 'supply');
         }
@@ -473,7 +499,9 @@
 
     function chooseDirection(field, position, target, enemies, hazards, now) {
         const currentRisk = riskAt(position, enemies, hazards);
-        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0;
+        const insideShrine = withinShrine(target);
+        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (insideShrine && currentRisk.crowd > 28);
+        if (insideShrine && !urgent) return { direction: stationary, urgent, holdingShrine: true };
         if (!settings.walk && (urgent || !target)) return { direction: stationary, urgent };
         if (now >= planner.turnAt) {
             const index = directions.indexOf(planner.direction);
@@ -518,8 +546,8 @@
         return { direction: best, urgent, waypoint };
     }
 
-    function observeProgress(target, position, waypoint, urgent, now) {
-        if (urgent || !target) {
+    function observeProgress(target, position, waypoint, suspended, now) {
+        if (suspended || !target) {
             planner.progress = null;
             return;
         }
@@ -540,16 +568,47 @@
         setStatus(message);
     }
 
+    function handleLuckyChest() {
+        const dialog = document.querySelector('.rl-wrap');
+        if (shown(dialog)) {
+            if (shown(dialog.querySelector('.rl-prize.bad'))) {
+                pause('幸运宝箱开启失败，等待处理');
+                return true;
+            }
+            const claim = dialog.querySelector('.rl-panel.won .rl-take');
+            const claiming = shown(claim);
+            const button = claiming ? claim : dialog.querySelector('.rl-go');
+            if (shown(button)) {
+                pause(claiming ? '正在领取幸运宝箱奖励' : '正在开启幸运宝箱');
+                if (!button.disabled && !luckyClicks.has(button)) {
+                    luckyClicks.add(button);
+                    button.click();
+                }
+            } else {
+                pause('等待幸运宝箱开奖');
+            }
+            return true;
+        }
+
+        const intro = document.querySelector('.rl-npcdlg');
+        if (!shown(intro)) return false;
+        pause('正在继续幸运宝箱引导');
+        const next = intro.querySelector('.panel-foot button');
+        if (shown(next) && !next.disabled) next.click();
+        return true;
+    }
+
     function tick(now) {
         if (!connected && now >= probeAt) {
             probeAt = now + 1500;
             void connect();
         }
         if (!enabled) return;
-        if (!settings.walk && !settings.loot) return pause('请选择要启用的功能');
+        if (!settings.walk && !settings.loot && !settings.shrine) return pause('请选择要启用的功能');
         if (incompatible) return pause('当前游戏版本暂不兼容');
-        if (!shown(document.getElementById('field-hud'))) return pause('等待进入副本');
         const field = scene;
+        if (settings.loot && field?.roletaBusy && !field.pvp && !field.over && field.hp > 0 && handleLuckyChest()) return;
+        if (!shown(document.getElementById('field-hud'))) return pause('等待进入副本');
         if (!field || now - sceneTime > sceneTimeout) return pause('等待副本画面');
         if (field.pvp) return pause('当前为 PvP 对局');
         if (field.over || field.hp <= 0) return pause('本局已结束');
@@ -568,14 +627,15 @@
         const enemies = field.enemies.filter(enemy => !enemy.dead && point(enemy)
             && (enemy.brain || distance(position, enemy) < 300));
         const hazards = hazardList(field, enemies);
-        const target = settings.loot ? pickTarget(field, position, now) : null;
-        const { direction, urgent, waypoint } = chooseDirection(field, position, target, enemies, hazards, now);
-        observeProgress(target, position, waypoint, urgent, now);
+        const target = pickTarget(field, position, now);
+        const { direction, urgent, waypoint, holdingShrine } = chooseDirection(field, position, target, enemies, hazards, now);
+        observeProgress(target, position, waypoint, urgent || holdingShrine, now);
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (target) setStatus(!waypoint || direction === stationary ? '等待安全的拾取路线'
-            : target.type === 'supply' ? '正在接近补给箱' : target.type === 'chest' ? '正在接近宝箱' : '正在接近掉落物');
+        else if (holdingShrine) setStatus('正在触发祭坛');
+        else if (target) setStatus(!waypoint || direction === stationary ? '等待安全路线'
+            : `正在接近${targetTypes[target.type].label}`);
         else setStatus(settings.walk ? '正在走位' : '等待掉落');
     }
 
