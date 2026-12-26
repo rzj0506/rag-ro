@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.7
+// @version      0.1.9
 // @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -84,7 +84,7 @@
     function newPlanner() {
         return {
             direction: stationary, patrol: directions[0], turnAt: 0, ignored: new WeakMap(),
-            progress: null, route: null, preparingTree: null,
+            progress: null, route: null, preparingTree: null, ritualOrbit: null,
         };
     }
 
@@ -466,27 +466,31 @@
         return field.map.walkable(x, y) && !field.ninho?.blocked(x, y);
     }
 
-    function clearLine(field, start, end) {
+    function clearLine(field, start, end, blocked) {
         const steps = Math.ceil(distance(start, end) / 8);
         let previousY = start.y;
         for (let step = 1; step <= steps; step++) {
             const x = start.x + (end.x - start.x) * step / steps;
             const y = start.y + (end.y - start.y) * step / steps;
-            if (!walkable(field, x, previousY) || !walkable(field, x, y)) return false;
+            if (!walkable(field, x, previousY) || !walkable(field, x, y) || blocked?.({ x, y })) return false;
             previousY = y;
         }
         return true;
     }
 
-    function findLootRoute(field, position, drop) {
+    function* findLootRoute(field, position, target) {
         const map = field.map;
         const { gatWidth: width, gatHeight: height } = map.meta ?? {};
         if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0
             || typeof map.cell !== 'function' || typeof map.cellToLogic !== 'function') return [];
+        const { drop, ritual } = target;
         const start = map.cell(position.x, position.y);
         const goal = map.cell(drop.x, drop.y);
         if (start < 0 || goal < 0) return [];
 
+        // The tree accepts taps within five tiles. Leave one tile of margin for movement.
+        const reach = ritual ? tileSize(field) * 4 : 24;
+        const visitLimit = ritual ? width * height : 6400;
         const goalX = goal % width;
         const goalY = Math.floor(goal / width);
         const remaining = cell => Math.abs(cell % width - goalX) + Math.abs(Math.floor(cell / width) - goalY);
@@ -495,8 +499,7 @@
         queue[first] = [{ cell: start, steps: 0 }];
         const costs = new Map([[start, 0]]);
         const previous = new Map([[start, -1]]);
-        // Explore the cheapest routes toward the target first, including distant minimap markers.
-        for (let score = first, visited = 0; score < queue.length && visited < 6400;) {
+        for (let score = first, visited = 0; score < queue.length && visited < visitLimit;) {
             const entry = queue[score]?.pop();
             if (!entry) {
                 score++;
@@ -505,9 +508,11 @@
             const { cell, steps } = entry;
             if (costs.get(cell) !== steps) continue;
             visited++;
+            // Keep spanning the forest across ticks without blocking a game frame.
+            if (ritual && visited % 1600 === 0) yield;
             const column = cell % width;
             const row = Math.floor(cell / width);
-            if (distance(map.cellToLogic(column, row), drop) <= 24) {
+            if (distance(map.cellToLogic(column, row), drop) <= reach) {
                 const path = [];
                 for (let step = cell; step !== start; step = previous.get(step)) {
                     path.push(map.cellToLogic(step % width, Math.floor(step / width)));
@@ -536,17 +541,26 @@
             return target?.drop;
         }
 
-        let route = planner.route;
-        if (route?.drop === target.drop && route.path[route.index]) {
+        if (planner.route?.drop !== target.drop) {
+            planner.route = { drop: target.drop, path: [], index: 0, retryAt: now, search: null };
+        }
+        const route = planner.route;
+        if (route.path[route.index]) {
             while (route.index + 1 < route.path.length
                 && clearLine(field, position, route.path[route.index + 1])) route.index++;
             const waypoint = route.path[route.index];
             if (clearLine(field, position, waypoint)) return waypoint;
         }
-        if (route?.drop === target.drop && now < route.retryAt) return null;
-        route = { drop: target.drop, path: findLootRoute(field, position, target.drop), index: 0, retryAt: now + 900 };
-        planner.route = route;
-        return route.path[0];
+        if (now < route.retryAt) return null;
+        route.search ??= findLootRoute(field, position, target);
+        const result = route.search.next();
+        if (!result.done) return null;
+        route.search = null;
+        route.path = result.value;
+        route.index = 0;
+        route.retryAt = now + 900;
+        const waypoint = route.path[0];
+        return waypoint && clearLine(field, position, waypoint) ? waypoint : null;
     }
 
     function terrainPressure(field, position, crowd) {
@@ -593,7 +607,7 @@
             const speed = field.baseSpeed * field.moveMul;
             const pace = Number.isFinite(speed) && speed > 0 ? speed : 170;
             const gameSpeed = Number.isFinite(field.fast) && field.fast > 0 ? field.fast : 1;
-            const lead = near ? 15 : Math.max(45, separation / pace * gameSpeed * 2.5 + 15);
+            const lead = near ? 15 : Math.max(45, separation / pace * gameSpeed * 3 + 25);
             if (secondsLeft > lead) return null;
         }
         planner.preparingTree = ritual;
@@ -607,6 +621,50 @@
         const ringSize = ritual.ring?.size;
         const radius = Number.isFinite(ringSize) && ringSize > 0 ? ringSize : groundRadius;
         return Number.isFinite(radius) && radius > 0 ? { center: ritual.treeAt, radius } : null;
+    }
+
+    function ritualWaypoint(field, arena, position, hazards, urgent, now) {
+        const { center, radius } = arena;
+        const count = directions.length;
+        let orbit = planner.ritualOrbit;
+        if (orbit?.center !== center || orbit.radius !== radius) {
+            const angle = Math.atan2(position.y - center.y, position.x - center.x);
+            const index = (Math.round(angle / (2 * Math.PI / count)) + count) % count;
+            orbit = planner.ritualOrbit = { center, radius, index, waypoint: null };
+        }
+        const blocked = !urgent && hazards.length
+            ? step => hazards.some(hazard => hazardClearance(step, hazard) < 13) : null;
+        const previous = orbit.waypoint;
+        const arrival = Math.min(16, radius * .1);
+        if (previous) {
+            const remaining = distance(position, previous);
+            if (orbit.remaining - remaining > 8) {
+                orbit.remaining = remaining;
+                orbit.advancedAt = now;
+            }
+            if (remaining > arrival && now - orbit.advancedAt < 1500
+                && clearLine(field, position, previous, blocked)) return previous;
+        }
+
+        // In a narrow clearing, walk back across the available space when the outer loop is blocked.
+        const first = orbit.index + (previous ? 1 : 0);
+        for (const fraction of [.85, .65, 0]) {
+            const slots = fraction === 0 ? 1 : count;
+            for (let offset = 0; offset < slots; offset++) {
+                const index = (first + offset) % count;
+                const direction = directions[index];
+                const waypoint = { x: center.x + direction.x * radius * fraction, y: center.y + direction.y * radius * fraction };
+                const remaining = distance(position, waypoint);
+                if (remaining <= arrival || (previous && distance(previous, waypoint) < radius * .4)
+                    || !clearLine(field, position, waypoint, blocked)) continue;
+                orbit.index = index;
+                orbit.waypoint = waypoint;
+                orbit.remaining = remaining;
+                orbit.advancedAt = now;
+                return waypoint;
+            }
+        }
+        return null;
     }
 
     function ritualPatrol(arena, position, separation, enemies) {
@@ -630,7 +688,7 @@
     }
 
     function ritualEdgePenalty(separation, radius) {
-        return Math.max(0, separation - radius * .48) * 1.5 + Math.max(0, separation - radius * .82) * 5;
+        return Math.max(0, separation - radius * .83) * 1.5 + Math.max(0, separation - radius * .9) * 5;
     }
 
     function chooseDirection(field, position, target, enemies, hazards, now, arena) {
@@ -649,16 +707,22 @@
         const lookahead = Number.isFinite(speed) ? Math.max(32, Math.min(72, speed * .32)) : 48;
         const ritualDistance = arena ? distance(position, arena.center) : 0;
         const insideRitual = arena && ritualDistance <= arena.radius;
-        const returning = arena && ritualDistance > arena.radius * .56;
+        const returning = arena && !insideRitual;
         const moveTarget = returning ? { drop: arena.center, type: 'tree' } : target;
         const goingToTree = target?.type === 'tree';
-        const waypoint = urgent && !goingToTree ? null : lootWaypoint(field, position, moveTarget, now);
+        const orbitWaypoint = insideRitual ? ritualWaypoint(field, arena, position, hazards, urgent, now) : null;
+        const waypoint = orbitWaypoint ?? (urgent && !goingToTree ? null : lootWaypoint(field, position, moveTarget, now));
+        if (goingToTree && !waypoint && !urgent) return { direction: stationary, urgent, waypoint };
+        const followingRoute = goingToTree || returning || Boolean(orbitWaypoint);
         const targetDistance = waypoint ? distance(position, waypoint) : 0;
-        const pathLength = waypoint && moveTarget.type !== 'drop'
-            ? Math.min(lookahead, Math.max(16, targetDistance)) : lookahead;
+        const stepDistance = Number.isFinite(speed) ? speed * tickInterval / 1000 : 16;
+        const minPathLength = orbitWaypoint ? Math.max(16, Math.ceil(stepDistance / 8) * 8) : 16;
+        const pathLength = waypoint && moveTarget?.type !== 'drop'
+            ? Math.min(lookahead, Math.max(minPathLength, targetDistance)) : lookahead;
         const patrol = arena ? ritualPatrol(arena, position, ritualDistance, enemies) : planner.patrol;
-        const terrainWeight = goingToTree && waypoint ? .5 : 1;
+        const terrainWeight = followingRoute && waypoint ? .5 : 1;
         let best = stationary;
+        let bestAdvancesSafely = false;
         let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .5;
         if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd) * terrainWeight;
         if (insideRitual) bestScore -= ritualEdgePenalty(ritualDistance, arena.radius);
@@ -666,7 +730,7 @@
 
         for (const direction of directions) {
             const path = candidatePath(field, position, direction, pathLength);
-            if (path.length < 2) continue;
+            if (path.length < (followingRoute ? 1 : 2)) continue;
             const end = path.at(-1);
             const endRitualDistance = insideRitual ? distance(end, arena.center) : 0;
             if (insideRitual && !urgent && endRitualDistance > Math.max(ritualDistance, arena.radius * .94)) continue;
@@ -679,22 +743,26 @@
                 crossingContact = Math.max(crossingContact, sample.contact - currentRisk.contact);
             }
             const progress = waypoint ? (targetDistance - distance(end, waypoint)) * (urgent ? .2 : 1) : 0;
+            const advancesSafely = followingRoute && progress > 0 && !risk.warning && !risk.contact
+                && !crossingWarning && !crossingContact;
             const heading = direction.x * patrol.x + direction.y * patrol.y;
-            const patrolBonus = settings.walk && !urgent && !waypoint ? heading * 12 + path.length : 0;
+            const patrolBonus = !urgent && orbitWaypoint ? heading * 5
+                : settings.walk && !urgent && !waypoint ? heading * 12 + path.length : 0;
             const continuity = direction === planner.direction ? 3 : 0;
             const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) * terrainWeight : 0;
             const edge = insideRitual ? ritualEdgePenalty(endRitualDistance, arena.radius) : 0;
             const score = progress + patrolBonus + continuity - risk.warning * 46 - crossingWarning * 57
                 - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain - edge;
-            if (score <= bestScore) continue;
+            if (advancesSafely === bestAdvancesSafely ? score <= bestScore : !advancesSafely) continue;
             bestScore = score;
             best = direction;
+            bestAdvancesSafely = advancesSafely;
         }
         return { direction: best, urgent, waypoint };
     }
 
     function observeProgress(target, position, waypoint, suspended, now) {
-        if (suspended || !target) {
+        if (suspended || !target || (target.type === 'tree' && !waypoint)) {
             planner.progress = null;
             return;
         }
@@ -805,11 +873,13 @@
         setMovement(direction.keys);
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
-        else if (ritual) setStatus(distance(position, ritual.center) > ritual.radius ? '正在返回仪式圈' : '仪式中，圈内引怪');
+        else if (ritual) setStatus(distance(position, ritual.center) > ritual.radius ? '正在返回仪式圈' : '仪式中，沿圈绕行引怪');
         else if (tree?.near) setStatus(tree.ritual.phase === 'asking' ? '等待绯红之树启动'
-            : tree.due ? '正在触发绯红之树' : '已到树旁，等待设定时间');
+            : tree.due ? '正在触发绯红之树' : settings.walk ? '已到树旁，绕行等待设定时间' : '已到树旁，等待设定时间');
         else if (holding) setStatus('正在触发祭坛');
         else if (treeDue && treeUnavailable) setStatus(field.ritual?.phase === 'off' ? '本局绯红之树未开放' : '等待绯红之树生成');
+        else if (tree && !waypoint) setStatus(planner.route?.search ? '正在规划前往绯红之树的路线' : '暂未找到通往绯红之树的路线');
+        else if (tree && direction === stationary) setStatus('等待安全时机接近绯红之树');
         else if (target) setStatus(!waypoint || direction === stationary ? '等待安全路线'
             : tree && !tree.due ? '提前前往绯红之树' : `正在接近${targetTypes[target.type].label}`);
         else setStatus(settings.walk ? '正在走位'
