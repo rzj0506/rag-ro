@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.10
+// @version      0.1.11
 // @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -48,6 +48,7 @@
     const heldKeys = new Set();
     const luckyClicks = new WeakSet();
     const treeRetryAt = new WeakMap();
+    const treeRewards = new WeakMap();
     const attemptedModules = new Set();
     const saved = loadSettings();
     const settings = {
@@ -616,13 +617,15 @@
 
     function activeRitualArea(field) {
         const ritual = field.ritual;
-        if (ritual?.phase !== 'active' || !point(ritual.treeAt)) return null;
+        const settling = ritual?.phase === 'ending';
+        if ((!settling && ritual?.phase !== 'active') || !point(ritual.treeAt)) return null;
         const groundRadius = ritual.rad * tileSize(field);
         const ringSize = ritual.ring?.size;
         const radius = Number.isFinite(ringSize) && ringSize > 0 ? ringSize : groundRadius;
         if (!Number.isFinite(radius) || radius <= 0) return null;
         const nextWaveIn = ritual.W?.[ritual.wave]?.at - ritual.rt;
-        return { center: ritual.treeAt, radius, active: true, regroup: nextWaveIn >= 0 && nextWaveIn <= 1.6 };
+        return { center: ritual.treeAt, radius, active: true, settling,
+            regroup: !settling && nextWaveIn >= 0 && nextWaveIn <= 1.6 };
     }
 
     function ritualLureDirection(arena, enemies) {
@@ -650,7 +653,9 @@
         if (orbit?.center !== center || orbit.radius !== radius || orbit.active !== arena.active) {
             const angle = Math.atan2(position.y - center.y, position.x - center.x);
             const index = (Math.round(angle / (2 * Math.PI / count)) + count) % count;
-            orbit = planner.ritualOrbit = { center, radius, active: arena.active, index, waypoint: null };
+            orbit = planner.ritualOrbit = {
+                center, radius, active: arena.active, index, waypoint: null, stretchAt: now, stretchIndex: null, stretching: false,
+            };
         }
         const blocked = !urgent && hazards.length
             ? step => hazards.some(hazard => hazardClearance(step, hazard) < 13) : null;
@@ -658,9 +663,15 @@
         const centerApproach = arena.regroup ? radius * .14 : radius * .35;
         if (!urgent && (arena.regroup || (arena.active && !previous))
             && distance(position, center) > centerApproach && clearLine(field, position, center, blocked)) return center;
-        const arrival = Math.min(16, radius * .1);
+        const crossing = arena.active && !arena.regroup;
+        const arrival = crossing ? Math.min(12, radius * .1) : Math.min(16, radius * .1);
         if (previous) {
             const remaining = distance(position, previous);
+            if (orbit.stretching && remaining <= arrival) {
+                orbit.stretching = false;
+                orbit.stretchAt = now + 2200;
+                orbit.stretchIndex = orbit.index;
+            }
             if (orbit.remaining - remaining > 8) {
                 orbit.remaining = remaining;
                 orbit.advancedAt = now;
@@ -668,22 +679,28 @@
             const nearCenter = distance(previous, center) <= radius * .5;
             const towardPack = lure && ((previous.x - center.x) * lure.x + (previous.y - center.y) * lure.y) < -radius * .28;
             if (remaining > (previous === center ? 8 : arrival) && now - orbit.advancedAt < 1500
-                && (!arena.regroup || nearCenter) && !towardPack
+                && (!arena.regroup || nearCenter) && (!towardPack || orbit.stretching)
+                && (!crossing || now < orbit.stretchAt || orbit.stretching)
                 && clearLine(field, position, previous, blocked)) return previous;
         }
 
-        // During the ritual, take long chords through the circle and favor the opposite side of incoming monsters.
-        const crossing = arena.active && !arena.regroup;
-        const stride = crossing ? 3 : 1;
-        const first = (orbit.index + (previous ? stride : 0)) % count;
+        // Use short crossings near the tree, with occasional longer crossings in opposite directions.
+        const stretch = crossing && now >= orbit.stretchAt;
+        const stride = crossing ? count / 2 : 1;
+        const first = (stretch && orbit.stretchIndex !== null ? orbit.stretchIndex + stride
+            : orbit.index + (previous ? stride : 0)) % count;
         const order = directions.map((_, offset) => (first + offset) % count);
-        if (lure) {
+        if (lure && !stretch) {
             const preferred = directions[first];
             const x = preferred.x + lure.x * 2.5;
             const y = preferred.y + lure.y * 2.5;
             order.sort((a, b) => (directions[b].x - directions[a].x) * x + (directions[b].y - directions[a].y) * y);
         }
-        const fractions = arena.regroup ? [.25, .2, 0] : crossing ? [.78, .65, 0] : [.85, .65, 0];
+        const tile = tileSize(field);
+        const inner = Math.min(.56, tile * 2.8 / radius);
+        const extended = Math.min(.8, tile * 4.7 / radius);
+        const fractions = arena.regroup ? [.25, .2, 0]
+            : crossing ? stretch ? [extended, inner, 0] : [inner, 0] : [.85, .65, 0];
         for (const fraction of fractions) {
             const slots = fraction === 0 ? 1 : count;
             for (let offset = 0; offset < slots; offset++) {
@@ -692,13 +709,15 @@
                 const waypoint = fraction === 0 ? center
                     : { x: center.x + direction.x * radius * fraction, y: center.y + direction.y * radius * fraction };
                 const remaining = distance(position, waypoint);
-                const minLeg = crossing && previous !== center && fraction > 0 ? radius * .72 : radius * .4;
+                const minLeg = crossing ? Math.min(radius * .55, tile * (fraction > 0 && previous !== center ? 3.5 : 1.8)) : radius * .4;
                 if (remaining <= (fraction === 0 ? 8 : arrival) || (previous && distance(previous, waypoint) < minLeg)
                     || !clearLine(field, position, waypoint, blocked)) continue;
                 orbit.index = index;
                 orbit.waypoint = waypoint;
                 orbit.remaining = remaining;
                 orbit.advancedAt = now;
+                orbit.stretching = stretch && fraction === extended;
+                if (stretch && !orbit.stretching) orbit.stretchAt = now + 600;
                 return waypoint;
             }
         }
@@ -760,7 +779,9 @@
             if (path.length < (followingRoute ? 1 : 2)) continue;
             const end = path.at(-1);
             const endRitualDistance = insideRitual ? distance(end, arena.center) : 0;
-            if (insideRitual && !urgent && endRitualDistance > Math.max(ritualDistance, arena.radius * .94)) continue;
+            const boundary = arena?.active ? (urgent ? 1 : .86) : .94;
+            if (insideRitual && (arena.active || !urgent)
+                && endRitualDistance > Math.max(ritualDistance, arena.radius * boundary)) continue;
             const risk = riskAt(end, enemies, hazards);
             let crossingWarning = 0;
             let crossingContact = 0;
@@ -820,6 +841,30 @@
         }
     }
 
+    function observeTreeReward(ritual) {
+        let reward = treeRewards.get(ritual);
+        if (!reward && (ritual?.phase === 'active' || ritual?.phase === 'ending')) {
+            reward = { opened: false, attempts: 0, retryAt: 0 };
+            treeRewards.set(ritual, reward);
+        }
+        if (reward && ritual.shopOpen) reward.opened = true;
+        return reward;
+    }
+
+    function rewardTreeTarget(ritual, reward, position, now) {
+        if (!reward || reward.opened || ritual.phase !== 'done' || !point(ritual.treeAt)
+            || typeof ritual.near !== 'function' || typeof ritual.padTap !== 'function') return null;
+        if (!ritual.opening && reward.attempts >= 3 && now >= reward.retryAt) return null;
+        const near = ritual.near();
+        if (near && !ritual.opening && now >= reward.retryAt && reward.attempts < 3) {
+            reward.attempts++;
+            reward.retryAt = now + 2500;
+            ritual.padTap();
+            if (ritual.shopOpen) reward.opened = true;
+        }
+        return { drop: ritual.treeAt, separation: distance(position, ritual.treeAt), type: 'tree', ritual, near };
+    }
+
     function handleLuckyChest() {
         const dialog = document.querySelector('.rl-wrap');
         if (shown(dialog)) {
@@ -865,9 +910,12 @@
         if (!shown(document.getElementById('field-hud'))) return pause('等待进入副本');
         if (!field || now - sceneTime > sceneTimeout) return pause('等待副本画面');
         if (field.pvp) return pause('当前为 PvP 对局');
+        const treeReward = observeTreeReward(field.ritual);
+        if (field.ritual?.shopOpen) return pause('绯红之树贡品兑换');
         const treeDue = settings.treeMinutes > 0 && field.time >= settings.treeMinutes * 60;
         const treeUnavailable = field.ritual?.phase === 'off' || !point(field.ritual?.treeAt);
         if (field.over || field.hp <= 0) {
+            if (treeReward && !treeReward.opened) return pause('本局已结束，未打开绯红之树贡品兑换');
             if (treeDue && !['active', 'ending', 'done'].includes(field.ritual?.phase)) {
                 return pause(treeUnavailable ? '本局已结束，绯红之树未开放' : '本局已结束，绯红之树未触发');
             }
@@ -890,13 +938,16 @@
         const hazards = hazardList(field, enemies);
         const tree = scheduledTree(field, position);
         if (tree?.due && tree.near) triggerTree(tree.ritual, now);
+        const rewardTree = rewardTreeTarget(field.ritual, treeReward, position, now);
+        if (field.ritual?.shopOpen) return pause('绯红之树贡品兑换');
         const ritual = settings.walk ? activeRitualArea(field) : null;
-        const waitingArea = settings.walk && tree?.near ? {
-            center: tree.drop,
+        const nearbyTree = rewardTree?.near ? rewardTree : tree?.near ? tree : null;
+        const waitingArea = settings.walk && nearbyTree ? {
+            center: nearbyTree.drop,
             radius: tileSize(field) * 5,
-            regroup: tree.secondsLeft > 0 && tree.secondsLeft <= 1.6 * Math.max(1, field.fast || 1),
+            regroup: nearbyTree.secondsLeft > 0 && nearbyTree.secondsLeft <= 1.6 * Math.max(1, field.fast || 1),
         } : null;
-        const target = ritual || tree?.near ? null : tree ?? pickTarget(field, position, now);
+        const target = ritual || nearbyTree ? null : rewardTree ?? tree ?? pickTarget(field, position, now);
         const { direction, urgent, waypoint, holding } = chooseDirection(
             field, position, target, enemies, hazards, now, ritual ?? waitingArea,
         );
@@ -905,7 +956,9 @@
         planner.direction = direction;
         if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
         else if (ritual) setStatus(distance(position, ritual.center) > ritual.radius ? '正在返回仪式圈'
-            : ritual.regroup ? '仪式中，回圈内侧接下一波' : '仪式中，穿圈引怪');
+            : ritual.settling ? '等待绯红之树贡品结算' : ritual.regroup ? '仪式中，回圈内侧接下一波' : '仪式中，内圈往返引怪');
+        else if (rewardTree) setStatus(rewardTree.near ? '正在打开绯红之树贡品兑换' : '返回绯红之树打开贡品兑换');
+        else if (treeReward && !treeReward.opened && field.ritual.phase === 'done') setStatus('贡品兑换未打开，可点树手动重试');
         else if (tree?.near) setStatus(tree.ritual.phase === 'asking' ? '等待绯红之树启动'
             : tree.due ? '正在触发绯红之树' : waitingArea?.regroup ? '靠近树心，等待触发'
             : settings.walk ? '已到树旁，绕行等待设定时间' : '已到树旁，等待设定时间');
