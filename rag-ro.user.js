@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.12
-// @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
+// @version      0.1.13
+// @description  副本自动走位、拾取、结算带回、触发祭坛和定时触发绯红之树。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
 // @run-at       document-idle
@@ -46,6 +46,17 @@
         lucky: { priority: 4, label: '幸运宝箱' },
         tree: { priority: 5, label: '绯红之树' },
     };
+    const carryGroups = {
+        card: '卡片', relic: '遗物', highGear: '史诗／传说装备', atlas: '开荒资源',
+        pet: '宠物蛋', rareGear: '稀有装备', material: '材料与消耗品', gear: '普通装备',
+    };
+    const carryModes = ['off', 'select', 'return'];
+    const carryRarities = [
+        /^(?:common|comum|普通|常見|常见)$/,
+        /^(?:rare|raro|稀有|罕見|罕见)$/,
+        /^(?:epic|epico|史詩|史诗)$/,
+        /^(?:legendary|lendario|傳說|传说)$/,
+    ];
     const heldKeys = new Set();
     const luckyClicks = new WeakSet();
     const treeRetryAt = new WeakMap();
@@ -55,6 +66,8 @@
     const settings = {
         walk: saved.walk !== false, loot: saved.loot !== false, shrine: saved.shrine !== false,
         treeMinutes: validMinutes(saved.treeMinutes), collapsed: saved.collapsed !== false, position: saved.position,
+        carryMode: carryModes.includes(saved.carryMode) ? saved.carryMode : 'select',
+        carryFill: saved.carryFill !== false, carryOrder: validCarryOrder(saved.carryOrder),
     };
     let enabled = false;
     let scene;
@@ -65,6 +78,7 @@
     let probeAt = 0;
     let run;
     let planner = newPlanner();
+    let carryResult;
     const panel = mountPanel();
 
     function loadSettings() {
@@ -81,6 +95,11 @@
 
     function validMinutes(value) {
         return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+
+    function validCarryOrder(value) {
+        const order = Array.isArray(value) ? value.filter(key => Object.hasOwn(carryGroups, key)) : [];
+        return [...new Set([...order, ...Object.keys(carryGroups)])];
     }
 
     function newPlanner() {
@@ -108,13 +127,25 @@
                 .run-state, small { color: #aeb9d6; font-size: 12px; }
                 .run-state[data-running="true"] { color: #aaf0dc; }
                 .actions { display: flex; gap: 6px; }
-                main { border-top: 1px solid #353c54; padding: 10px 12px; display: grid; gap: 9px; }
+                main { border-top: 1px solid #353c54; padding: 10px 12px; display: grid; gap: 9px;
+                    max-height: calc(100vh - 68px); overflow-y: auto; }
                 main[hidden] { display: none; }
                 .options { display: flex; gap: 8px; flex-wrap: wrap; }
                 label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
                 input { margin: 0; accent-color: #8fdec8; }
                 input[type="number"] { width: 4.6em; box-sizing: border-box; padding: 3px 5px;
                     border: 1px solid #515978; border-radius: 4px; background: #111521; color: inherit; font: inherit; }
+                .carry { border-top: 1px solid #353c54; padding-top: 7px; }
+                .carry summary { cursor: pointer; }
+                .carry-controls { display: grid; gap: 5px; margin-top: 6px; }
+                .carry select { max-width: 100%; background: #111521; border: 1px solid #515978;
+                    border-radius: 4px; color: inherit; font: inherit; }
+                .carry-order { display: grid; gap: 2px; padding-left: 1.5em; margin: 4px 0; }
+                .carry-order li { cursor: grab; padding-left: 2px; }
+                .carry-order li div { display: flex; align-items: center; gap: 4px; }
+                .carry-order li span { flex: 1; }
+                .carry-order li button { padding: 0 5px; }
+                .carry-order button:disabled { opacity: .35; cursor: default; }
                 button { padding: 4px 7px; border: 1px solid #8fdec8; border-radius: 6px; white-space: nowrap;
                     background: #aaf0dc; color: #14282e; font: inherit; font-weight: 700; cursor: pointer; }
                 button[aria-pressed="true"] { background: #1d343d; color: #bdffec; }
@@ -140,6 +171,22 @@
                             aria-describedby="tree-minutes-hint"> 分钟</label>
                         <br><small id="tree-minutes-hint">按副本计时，提前前往，0 为关闭</small>
                     </div>
+                    <details class="carry">
+                        <summary>结算带回</summary>
+                        <div class="carry-controls">
+                            <label>模式
+                                <select class="carry-mode">
+                                    <option value="off">关闭</option>
+                                    <option value="select">自动选好，手动返回</option>
+                                    <option value="return">自动带走并返回</option>
+                                </select>
+                            </label>
+                            <label><input type="checkbox" class="carry-fill">缺项时按优先级补位</label>
+                            <small>拖动或用箭头调整补位顺序</small>
+                            <ol class="carry-order"></ol>
+                            <button type="button" class="fold carry-reset">恢复默认顺序</button>
+                        </div>
+                    </details>
                     <output aria-live="polite">已停止</output>
                 </main>
             </section>`;
@@ -151,6 +198,67 @@
         const runState = shadow.querySelector('.run-state');
         const minutes = shadow.querySelector('.tree-minutes');
         const status = shadow.querySelector('output');
+        const carryMode = shadow.querySelector('.carry-mode');
+        const carryFill = shadow.querySelector('.carry-fill');
+        const carryOrder = shadow.querySelector('.carry-order');
+        carryMode.value = settings.carryMode;
+        carryFill.checked = settings.carryFill;
+        carryMode.addEventListener('change', () => {
+            settings.carryMode = carryMode.value;
+            saveSettings();
+        });
+        carryFill.addEventListener('change', () => {
+            settings.carryFill = carryFill.checked;
+            saveSettings();
+        });
+        const moveCarryGroup = (from, to) => {
+            if (from === to || from < 0 || to < 0 || to >= settings.carryOrder.length) return;
+            const [group] = settings.carryOrder.splice(from, 1);
+            settings.carryOrder.splice(to, 0, group);
+            saveSettings();
+            renderCarryOrder(to);
+        };
+        const renderCarryOrder = focusIndex => {
+            carryOrder.replaceChildren(...settings.carryOrder.map((key, index) => {
+                const row = document.createElement('li');
+                const layout = document.createElement('div');
+                const label = document.createElement('span');
+                label.textContent = carryGroups[key];
+                row.draggable = true;
+                row.addEventListener('dragstart', event => {
+                    event.dataTransfer.setData('application/x-rag-ro-carry-group', key);
+                    event.dataTransfer.effectAllowed = 'move';
+                });
+                row.addEventListener('dragover', event => {
+                    if (event.dataTransfer.types.includes('application/x-rag-ro-carry-group')) event.preventDefault();
+                });
+                row.addEventListener('drop', event => {
+                    event.preventDefault();
+                    const from = settings.carryOrder.indexOf(event.dataTransfer.getData('application/x-rag-ro-carry-group'));
+                    moveCarryGroup(from, index);
+                });
+                layout.append(label);
+                for (const [offset, symbol, description] of [[-1, '↑', '上移'], [1, '↓', '下移']]) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'fold';
+                    button.textContent = symbol;
+                    button.setAttribute('aria-label', `${description}${carryGroups[key]}`);
+                    button.disabled = !settings.carryOrder[index + offset];
+                    button.addEventListener('click', () => moveCarryGroup(index, index + offset));
+                    layout.append(button);
+                }
+                row.append(layout);
+                return row;
+            }));
+            carryOrder.children[focusIndex]?.querySelector('button:not(:disabled)')?.focus();
+        };
+        shadow.querySelector('.carry-reset').addEventListener('click', () => {
+            settings.carryOrder = validCarryOrder();
+            saveSettings();
+            renderCarryOrder();
+        });
+        renderCarryOrder();
         const renderFold = () => {
             frame.classList.toggle('collapsed', settings.collapsed);
             details.hidden = settings.collapsed;
@@ -209,6 +317,10 @@
             renderFold();
             settings.position = place(left, top);
             saveSettings();
+        });
+        shadow.querySelector('.carry').addEventListener('toggle', () => {
+            const { left, top } = host.getBoundingClientRect();
+            place(left, top);
         });
         let drag;
         handle.addEventListener('pointerdown', event => {
@@ -287,6 +399,10 @@
         if (event.isTrusted && enabled && event.target instanceof Element && event.target.matches('#game canvas')) {
             setEnabled(false, '已手动接管');
         }
+    }, true);
+    document.addEventListener('click', event => {
+        if (event.isTrusted && carryResult && event.target instanceof Element
+            && event.target.closest('#res-bag .bag-it, #res-back')) carryResult.manual = true;
     }, true);
     window.addEventListener('blur', releaseMovement);
     window.addEventListener('pagehide', releaseMovement);
@@ -926,14 +1042,229 @@
         return true;
     }
 
+    function carryText(value) {
+        return String(value ?? '').normalize('NFKC').normalize('NFD').replace(/\p{Diacritic}/gu, '')
+            .replace(/\s+/g, ' ').trim().toLowerCase();
+    }
+
+    function carryItem(button, field, index) {
+        const { k: key, tip, itemName } = button.dataset;
+        if (!/^[es]\d+$/.test(key)) return null;
+        const row = Number(key.slice(1));
+        const equipment = key.startsWith('e');
+        const id = equipment ? Number(field?.items?.[row]) : row;
+        const label = (itemName || tip || button.getAttribute('title') || button.getAttribute('aria-label') || key)
+            .replace(/\s*[×x]\s*\d+\s*$/iu, '').trim();
+        const suffix = label.match(/\s*[(（]([^()（）]+)[)）]\s*$/u);
+        const suffixRarity = carryRarities.findIndex(pattern => pattern.test(carryText(suffix?.[1])));
+        const name = suffixRarity >= 0 ? label.slice(0, suffix.index).trim() : label;
+        const knownRarity = carryRarities.findIndex(pattern => pattern.test(carryText(field?.itemRars?.[row])));
+        const rarity = equipment ? Math.max(knownRarity, suffixRarity, Number(button.classList.contains('r'))) : 0;
+        const normalized = carryText(name);
+        const specialRelic = (id >= 990001 && id < 991000) || /\b(?:relic|reliquia)\b|遗物|遺物|聖物|圣物/u.test(normalized);
+        const atlasResource = (id >= 994001 && id < 994200) || (id >= 991001 && id <= 991013)
+            || /atlas map|mapa do atlas|\b(?:stele|estela)\b|地图石头|地圖石頭|水晶地[图圖]|石碑/u.test(normalized);
+        const petEgg = /\b(?:ovo|egg)\b|寵物蛋|宠物蛋/u.test(normalized);
+        let group = 'material';
+        if (button.classList.contains('card')) group = 'card';
+        else if (specialRelic) group = 'relic';
+        else if (equipment && rarity >= 2) group = 'highGear';
+        else if (atlasResource) group = 'atlas';
+        else if (petEgg) group = 'pet';
+        else if (equipment) group = rarity === 1 ? 'rareGear' : 'gear';
+        const aliases = [normalized, carryText(label), carryText(button.title), carryText(button.getAttribute('aria-label')),
+            carryText(button.querySelector('img[alt]')?.alt)];
+        return { key, id, name, aliases, rarity, group, index,
+            quantity: Number(button.querySelector('em')?.textContent.match(/\d+/)?.[0]) || 1 };
+    }
+
+    function carryRules(result, capacity) {
+        const rules = Array.from({ length: capacity - 1 }, () => '');
+        let configured = false;
+        for (const input of result.querySelectorAll('input:not([type]), input[type="search"], input[type="text"]')) {
+            const cue = [input.placeholder, input.getAttribute('aria-label'), input.title, input.name,
+                ...Array.from(input.labels ?? [], label => label.textContent)].join(' ').normalize('NFKC');
+            const match = cue.match(/第\s*(\d+)\s*[格欄栏]|(?:slot|espa[cç]o)\s*[-_# ]*\s*(\d+)/iu);
+            const slot = Number(input.dataset.keepSlot ?? input.dataset.carrySlot ?? match?.[1] ?? match?.[2]);
+            if (!Number.isInteger(slot) || slot < 2 || slot > capacity) continue;
+            configured = true;
+            rules[slot - 2] = carryText(input.dataset.itemId || input.dataset.selectedItemId || input.dataset.itemName || input.value);
+        }
+        return { rules, configured };
+    }
+
+    function carryBagSnapshot(bag, field) {
+        const slots = Array.from(bag.querySelectorAll('.bag-slots > .bag-slot'));
+        if (slots.length < 2 || !slots[0].classList.contains('saved') || slots.some(slot => slot.classList.contains('lock'))) return null;
+        const items = Array.from(bag.querySelectorAll('.bag-list:not(.bag-quest) button.bag-it[data-k]'),
+            (button, index) => carryItem(button, field, index)).filter(Boolean);
+        const byKey = new Map(items.map(item => [item.key, item]));
+        const reservedButton = slots[0].querySelector('button.bag-it[data-k]');
+        const reserved = reservedButton?.dataset.k;
+        const locked = reservedButton?.classList.contains('sv') === true;
+        const selected = slots.slice(1).map(slot => slot.querySelector('button.bag-it[data-k]')?.dataset.k).filter(Boolean);
+        // With no star selected, the game displays the last selected item in the first slot.
+        if (reserved && !locked) selected.push(reserved);
+        if (selected.some(key => !byKey.has(key)) || (reserved && !byKey.has(reserved))) return null;
+        return { slots, items, byKey, reserved, locked, selected };
+    }
+
+    function planCarry(snapshot, rules, order, fill) {
+        const rank = new Map(order.map((group, index) => [group, index]));
+        const sorted = snapshot.items.filter(item => item.key !== snapshot.reserved).sort((a, b) =>
+            rank.get(a.group) - rank.get(b.group) || b.rarity - a.rarity || b.quantity - a.quantity || a.index - b.index);
+        const used = new Set();
+        const picks = rules.map((rule, index) => {
+            if (!rule) return null;
+            const item = sorted.find(candidate => !used.has(candidate.key)
+                && (candidate.aliases.includes(rule) || (Number.isInteger(candidate.id) && String(candidate.id) === rule)));
+            if (!item) return null;
+            used.add(item.key);
+            return { slot: index + 2, item, specified: true };
+        });
+        if (fill) {
+            const rest = sorted.filter(item => !used.has(item.key));
+            for (let index = 0, next = 0; index < picks.length && next < rest.length; index++) {
+                if (!picks[index]) picks[index] = { slot: index + 2, item: rest[next++], specified: false };
+            }
+        }
+        const entries = picks.filter(Boolean);
+        const wanted = entries.map(entry => entry.item.key);
+        if (snapshot.reserved && !snapshot.locked) wanted.push(snapshot.reserved);
+        return { entries, wanted, reserved: snapshot.reserved, locked: snapshot.locked };
+    }
+
+    function sameCarryKeys(first, second) {
+        return first.length === second.length && first.every((key, index) => key === second[index]);
+    }
+
+    function applyCarrySelection(bag, snapshot, wanted) {
+        // Keep the longest prefix we can, then append the rest in slot order using the game's own controls.
+        let kept = 0;
+        const remove = snapshot.selected.filter(key => {
+            if (key !== wanted[kept]) return true;
+            kept++;
+            return false;
+        });
+        const findButton = key => bag.querySelector(`.bag-list:not(.bag-quest) button.bag-it[data-k="${key}"]`);
+        for (const [keys, selected] of [[remove, false], [wanted.slice(kept), true]]) {
+            for (const key of keys) {
+                const button = findButton(key);
+                if (!button || button.disabled || button.classList.contains('sv') || button.classList.contains('lost')) return false;
+                if (button.classList.contains('in') !== selected) button.click();
+                if (findButton(key)?.classList.contains('in') !== selected) return false;
+            }
+        }
+        return true;
+    }
+
+    function showCarryPreview(bag, plan) {
+        const text = plan.entries.map(({ slot, item, specified }) =>
+            `第${slot}格 ${item.name}（${specified ? '指定命中' : '自动补位'}）`).join('\n');
+        let preview = bag.querySelector('.rag-ro-carry-preview');
+        if (!preview) {
+            preview = document.createElement('div');
+            preview.className = 'rag-ro-carry-preview';
+            preview.style.cssText = 'margin:6px 0; font-size:12px; line-height:1.45; white-space:pre-line; overflow-wrap:anywhere';
+            bag.querySelector('.bag-slots')?.after(preview);
+        }
+        if (preview.textContent !== text) preview.textContent = text;
+    }
+
+    function handleCarryResult(field, now) {
+        const result = document.getElementById('result');
+        const bag = result?.querySelector('#res-bag');
+        if (!shown(result)) {
+            carryResult = null;
+            return false;
+        }
+        if (!shown(bag) || field?.pvp) return false;
+        const title = carryText(result.querySelector('#res-title')?.textContent);
+        if (!/胜利|勝利|\bvitoria\b|\bvictory\b/u.test(title)) return false;
+        if (document.body.classList.contains('mobile')) {
+            pause('移动端结算请手动带回');
+            return true;
+        }
+        if (carryResult?.result !== result || carryResult?.field !== field) {
+            carryResult = { result, field, since: now, signature: null, plan: null, manual: false, failed: false, submitted: false };
+        }
+        const state = carryResult;
+        if (state.manual || state.failed || state.submitted) {
+            pause(state.manual ? '带回清单已交给手动操作' : state.failed ? '带回清单未确认，请手动核对' : '已提交带回清单');
+            return true;
+        }
+        if (result.contains(document.activeElement)
+            && document.activeElement.matches('input, textarea, select, [contenteditable="true"]')) {
+            state.since = now;
+            pause('等待保留清单编辑完成');
+            return true;
+        }
+        const snapshot = carryBagSnapshot(bag, field);
+        if (!snapshot) {
+            pause('暂时无法读取结算栏位，请手动核对');
+            return true;
+        }
+        const { rules, configured } = carryRules(result, snapshot.slots.length);
+        if (!settings.carryFill && (!configured || !rules.some(Boolean))) {
+            pause('已关闭补位，等待指定要带回的物品');
+            return true;
+        }
+        const signature = JSON.stringify([snapshot.slots.length, rules, settings.carryMode, settings.carryOrder, settings.carryFill,
+            snapshot.items.map(item => [item.key, item.quantity, item.name, item.rarity])]);
+        if (signature !== state.signature) {
+            state.signature = signature;
+            state.since = now;
+            state.plan = null;
+        }
+        if (!state.plan && now - state.since < 350) {
+            pause('等结算掉落清单稳定');
+            return true;
+        }
+        if (!state.plan) {
+            const plan = planCarry(snapshot, rules, settings.carryOrder, settings.carryFill);
+            if (!applyCarrySelection(bag, snapshot, plan.wanted)) {
+                const current = carryBagSnapshot(bag, field);
+                if (current && (!snapshot.locked || (current.locked && current.reserved === snapshot.reserved))) {
+                    applyCarrySelection(bag, current, snapshot.selected);
+                }
+                state.failed = true;
+                pause('带回清单未确认，请手动核对');
+                return true;
+            }
+            state.plan = plan;
+            state.since = now;
+            pause('正在核对带回清单');
+            return true;
+        }
+        const plan = state.plan;
+        if (!sameCarryKeys(snapshot.selected, plan.wanted)
+            || (plan.locked && (!snapshot.locked || snapshot.reserved !== plan.reserved))) {
+            state.failed = true;
+            pause('带回清单已变化，请手动核对');
+            return true;
+        }
+        showCarryPreview(bag, plan);
+        const count = plan.wanted.length + Number(plan.locked);
+        const back = result.querySelector('#res-back');
+        if (settings.carryMode === 'return' && count > 0 && now - state.since >= 900 && shown(back) && !back.disabled) {
+            state.submitted = true;
+            back.click();
+            pause(`已提交 ${count} 格带回`);
+            return true;
+        }
+        pause(`已选好 ${count} 格带回`);
+        return true;
+    }
+
     function tick(now) {
         if (!connected && now >= probeAt) {
             probeAt = now + 1500;
             void connect();
         }
         if (!enabled) return;
+        if (settings.carryMode !== 'off' && handleCarryResult(scene, now)) return;
         if (!settings.walk && !settings.loot && !settings.shrine && settings.treeMinutes === 0) {
-            return pause('请选择要启用的功能');
+            return pause(settings.carryMode === 'off' ? '请选择要启用的功能' : '等待副本结算');
         }
         if (incompatible) return pause('当前游戏版本暂不兼容');
         const field = scene;
