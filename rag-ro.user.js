@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ragna Survivors 刷图助手
 // @namespace    https://github.com/rzj0506/rag-ro
-// @version      0.1.11
+// @version      0.1.12
 // @description  副本自动走位、拾取、触发祭坛和定时触发绯红之树，支持折叠面板。
 // @match        https://ragnasurvivors.online/*
 // @match        https://www.ragnasurvivors.online/*
@@ -22,6 +22,7 @@
 
     const tickInterval = 100;
     const sceneTimeout = 750;
+    const hazardHitMargin = 8;
     const movementKeys = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD' };
     const manualKeys = new Set([...Object.keys(movementKeys), 'arrowup', 'arrowleft', 'arrowdown', 'arrowright']);
     const directions = [
@@ -355,6 +356,25 @@
 
     function hazardList(field, enemies) {
         const hazards = field.teles.filter(telegraph => !telegraph.g?.destroyed).map(telegraph => telegraph.sp);
+        if (Array.isArray(field.batalha?.live)) {
+            const types = { c: 'ring', b: 'band', n: 'cone', l: 'line' };
+            const cell = tileSize(field);
+            const time = field.time;
+            for (const entry of field.batalha.live) {
+                const strike = entry?.s;
+                // Keep the dashed future pattern and the tracking marker available until they become active.
+                if (!Array.isArray(strike?.areas) || strike.done || time < strike.t0 || time < strike.tf
+                    || time > strike.t1 || (strike.follow && time < strike.lockAt)) continue;
+                for (const area of strike.areas) {
+                    if (!point(area) || !Object.hasOwn(types, area.k)) continue;
+                    hazards.push({
+                        s: types[area.k], x: area.x * cell, y: area.y * cell,
+                        r: area.r * cell, r0: (area.r0 ?? 0) * cell, len: area.len * cell, w: (area.w ?? 0) * cell,
+                        vx: area.vx, vy: area.vy, a: area.a, spread: area.s,
+                    });
+                }
+            }
+        }
         for (const enemy of enemies) {
             const brain = enemy.brain;
             for (const area of brain?.hz ?? []) {
@@ -400,7 +420,7 @@
         let warning = 0;
         let contact = 0;
         let crowd = 0;
-        for (const hazard of hazards) warning = Math.max(warning, 13 - hazardClearance(position, hazard));
+        for (const hazard of hazards) warning += Math.max(0, 13 - hazardClearance(position, hazard));
         for (const enemy of enemies) {
             const space = (enemy.radius ?? 12) + (enemy.kind === 'mob' ? 26 : 43);
             const separation = distance(position, enemy);
@@ -739,7 +759,8 @@
     function chooseDirection(field, position, target, enemies, hazards, now, arena) {
         const currentRisk = riskAt(position, enemies, hazards);
         const holding = withinShrine(target);
-        const urgent = currentRisk.warning > 0 || currentRisk.contact > 0 || (holding && currentRisk.crowd > 28);
+        const avoidingGround = currentRisk.warning > 0;
+        const urgent = avoidingGround || currentRisk.contact > 0 || (holding && currentRisk.crowd > 28);
         if (holding && !urgent) return { direction: stationary, urgent, holding };
         if (!settings.walk && (urgent || !target)) return { direction: stationary, urgent };
         if (now >= planner.turnAt) {
@@ -762,12 +783,15 @@
         const followingRoute = goingToTree || returning || Boolean(orbitWaypoint);
         const targetDistance = waypoint ? distance(position, waypoint) : 0;
         const stepDistance = Number.isFinite(speed) ? speed * tickInterval / 1000 : 16;
-        const minPathLength = orbitWaypoint ? Math.max(16, Math.ceil(stepDistance / 8) * 8) : 16;
+        const committedSteps = Math.max(1, Math.ceil(stepDistance / 8));
+        const minPathLength = orbitWaypoint || hazards.length ? Math.max(16, committedSteps * 8) : 16;
         const pathLength = waypoint && moveTarget?.type !== 'drop'
             ? Math.min(lookahead, Math.max(minPathLength, targetDistance)) : lookahead;
+        const clearHazards = hazards.filter(hazard => hazardClearance(position, hazard) >= hazardHitMargin);
         const patrol = arena ? ritualPatrol(arena, position, ritualDistance, lure) : planner.patrol;
         const terrainWeight = followingRoute && waypoint ? .5 : 1;
         let best = stationary;
+        let bestGroundRisk = currentRisk.warning;
         let bestAdvancesSafely = false;
         let bestScore = -currentRisk.warning * 46 - currentRisk.contact * 12 - currentRisk.crowd * .5;
         if (settings.walk) bestScore -= terrainPressure(field, position, currentRisk.crowd) * terrainWeight;
@@ -777,6 +801,9 @@
         for (const direction of directions) {
             const path = candidatePath(field, position, direction, pathLength);
             if (path.length < (followingRoute ? 1 : 2)) continue;
+            const entersHazard = path.slice(0, committedSteps)
+                .some(step => clearHazards.some(hazard => hazardClearance(step, hazard) < hazardHitMargin));
+            if (entersHazard && clearHazards.length === hazards.length) continue;
             const end = path.at(-1);
             const endRitualDistance = insideRitual ? distance(end, arena.center) : 0;
             const boundary = arena?.active ? (urgent ? 1 : .86) : .94;
@@ -799,14 +826,18 @@
             const continuity = direction === planner.direction ? 3 : 0;
             const terrain = settings.walk ? terrainPressure(field, end, risk.crowd) * terrainWeight : 0;
             const edge = insideRitual ? ritualEdgePenalty(endRitualDistance, arena.radius) : 0;
+            const groundRisk = risk.warning + crossingWarning + (entersHazard ? 13 : 0);
             const score = progress + patrolBonus + continuity - risk.warning * 46 - crossingWarning * 57
                 - risk.contact * 12 - crossingContact * 15 - risk.crowd * .5 - terrain - edge;
-            if (advancesSafely === bestAdvancesSafely ? score <= bestScore : !advancesSafely) continue;
+            if (avoidingGround && groundRisk > bestGroundRisk) continue;
+            if ((!avoidingGround || groundRisk === bestGroundRisk)
+                && (advancesSafely === bestAdvancesSafely ? score <= bestScore : !advancesSafely)) continue;
             bestScore = score;
+            bestGroundRisk = groundRisk;
             best = direction;
             bestAdvancesSafely = advancesSafely;
         }
-        return { direction: best, urgent, waypoint };
+        return { direction: best, urgent, waypoint, avoidingGround };
     }
 
     function observeProgress(target, position, waypoint, suspended, now) {
@@ -948,13 +979,14 @@
             regroup: nearbyTree.secondsLeft > 0 && nearbyTree.secondsLeft <= 1.6 * Math.max(1, field.fast || 1),
         } : null;
         const target = ritual || nearbyTree ? null : rewardTree ?? tree ?? pickTarget(field, position, now);
-        const { direction, urgent, waypoint, holding } = chooseDirection(
+        const { direction, urgent, waypoint, holding, avoidingGround } = chooseDirection(
             field, position, target, enemies, hazards, now, ritual ?? waitingArea,
         );
         observeProgress(target, position, waypoint, urgent || holding, now);
         setMovement(direction.keys);
         planner.direction = direction;
-        if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
+        if (avoidingGround) setStatus('正在避开地面伤害');
+        else if (urgent) setStatus(settings.walk ? '避开怪物或技能范围' : '附近有危险，等待拾取');
         else if (ritual) setStatus(distance(position, ritual.center) > ritual.radius ? '正在返回仪式圈'
             : ritual.settling ? '等待绯红之树贡品结算' : ritual.regroup ? '仪式中，回圈内侧接下一波' : '仪式中，内圈往返引怪');
         else if (rewardTree) setStatus(rewardTree.near ? '正在打开绯红之树贡品兑换' : '返回绯红之树打开贡品兑换');
